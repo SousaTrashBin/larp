@@ -310,7 +310,9 @@ pub fn uniform_loads() -> bool {
 ///   32 a first-lane read of two host waves without the round that asks
 ///   which half has a lane (where every lane has one).
 ///   64 one read for one place of a buffer the program cannot change,
-///   over the blocks above it, 1024 native SM 6.2 16-bit float ops where
+///   over the blocks above it.
+///   128 merges contiguous provably non-wrapping scalar `rawBufferLoad.f32`
+///   calls into wide loads. 1024 native SM 6.2 16-bit float ops where
 ///   the host supports them.
 ///
 /// Part of the translation: the shader cache keys on it (`larp-gpu`'s
