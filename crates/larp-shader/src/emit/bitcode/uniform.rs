@@ -380,6 +380,23 @@ impl Module {
         var
     }
 
+    /// Whether `x` is an element taken from a read of [`FIRST_LANE`]: the value whose
+    /// first-lane read [`Self::first_lane_loads`] makes. The fold of first-lane reads of
+    /// wave-uniform values (`opt.rs`, `fold_uniform_wave_reads`) leaves those reads in place
+    /// under `LARP_UNIFORM_LOADS`: they are there so the driver's compiler keeps the element in
+    /// scalar registers, which it does not see from the read alone.
+    pub(super) fn is_first_lane_load(&self, x: V) -> bool {
+        let V::Inst(e) = x else { return false };
+        let Op::Extract(V::Inst(c), _) = self.insts[e as usize].op else {
+            return false;
+        };
+        let Op::Call(f, _) = &self.insts[c as usize].op else {
+            return false;
+        };
+        let name = &self.funcs[*f as usize].name;
+        FIRST_LANE.iter().any(|r| name.starts_with(r))
+    }
+
     /// `LARP_UNIFORM_LOADS`: each 32-bit element (`f32` or `i32`) a read of [`FIRST_LANE`]
     /// gives at a uniform place ([`Self::varying`]) goes through `WaveReadLaneFirst` right
     /// after it is taken from the read, and everything that read it reads the first lane's.
