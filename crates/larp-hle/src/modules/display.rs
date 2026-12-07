@@ -136,7 +136,9 @@ fn last_error() -> HRESULT {
 /// A screenshot (`XAppCaptureTakeScreenshot`): the picture shown two
 /// presents from now is saved whole as a PNG file in [`photo_folder`]. The
 /// title takes photo mode's photos this way; when this failed it said it
-/// could not save them. The result (`XAppCaptureTakeScreenshotResult`: the
+/// could not save them. One is taken at a time: while an earlier one is
+/// still to be saved this fails with [`PHOTO_BUSY`] and takes nothing, so
+/// the title is never told of a photo that is not saved. The result (`XAppCaptureTakeScreenshotResult`: the
 /// local id, 250 chars, then at 252 the formats it is in) names it, in SDR.
 /// The title's own gallery does not see it: nothing here reads a
 /// screenshot back.
@@ -147,7 +149,10 @@ extern "system" fn take_screenshot(_: This, _user: *const c_void, result: *mut c
     const FORMATS: usize = 252;
     const SDR: u32 = 1;
     let folder = photo_folder();
-    larp_gpu::capture::photo(folder.clone());
+    if !larp_gpu::capture::photo(folder.clone()) {
+        tracing::warn!("screenshot: not taken, an earlier one is still being saved");
+        return PHOTO_BUSY;
+    }
     let n = TAKEN.fetch_add(1, Ordering::Relaxed) + 1;
     if !result.is_null() {
         let id = format!("larp-photo-{n}\0");
@@ -162,6 +167,10 @@ extern "system" fn take_screenshot(_: This, _user: *const c_void, result: *mut c
     tracing::info!(n, folder = %folder.display(), "screenshot: taken, saved as a photo");
     S_OK
 }
+
+/// A screenshot asked for while an earlier one is still to be saved
+/// (`HRESULT_FROM_WIN32(ERROR_BUSY)`).
+const PHOTO_BUSY: HRESULT = 0x8007_00AA_u32 as i32;
 
 /// Where screenshots go: `LARP_PHOTO_DIR`, else `larp photos` in the user's
 /// Pictures folder (where Windows has it, OneDrive's included).

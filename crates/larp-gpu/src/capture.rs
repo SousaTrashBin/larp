@@ -250,6 +250,10 @@ pub(crate) fn frame_drew(frame: u64, drawn: u64) {
 }
 
 /// The frame a photo is to be taken of ([`photo`]), `u64::MAX` for none.
+/// One photo at a time: a request is taken only while this is `u64::MAX`
+/// ([`photo_request`]), and whoever ends one clears exactly the frame it
+/// saw ([`photo_claim`]), so a request made in between is never cleared
+/// for another's picture.
 static PHOTO_AT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
 /// The folder photos go to ([`photo`]).
 static PHOTO_FOLDER: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
@@ -262,27 +266,57 @@ const PHOTO_WAIT: u64 = 30;
 /// `<folder>/photo_<date>_<time>.png`, whether or not a capture folder is
 /// set. For the title's own photos, which larp cannot hand to the
 /// console's photo store.
-pub fn photo(folder: PathBuf) {
-    *PHOTO_FOLDER.lock().unwrap_or_else(|e| e.into_inner()) = Some(folder);
-    PHOTO_AT.store(crate::queue::presented() + 2, std::sync::atomic::Ordering::Relaxed);
-}
-
-/// Whether frame `n` is to be a photo ([`photo`]).
-fn photo_due(n: u64) -> bool {
-    use std::sync::atomic::Ordering::Relaxed;
-    let at = PHOTO_AT.load(Relaxed);
-    if at == u64::MAX || n < at {
+///
+/// `false`, and nothing changes, while an earlier photo is still to be
+/// saved: the caller must not tell the title this one was taken.
+#[must_use]
+pub fn photo(folder: PathBuf) -> bool {
+    // Held over the request, so the folder is always the taken request's.
+    let mut to = PHOTO_FOLDER.lock().unwrap_or_else(|e| e.into_inner());
+    if !photo_request(&PHOTO_AT, crate::queue::presented() + 2) {
         return false;
     }
+    *to = Some(folder);
+    true
+}
+
+/// Asks for a photo of frame `at`. `false` if one is already waited for,
+/// which is left as it is.
+fn photo_request(slot: &std::sync::atomic::AtomicU64, at: u64) -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    slot.compare_exchange(u64::MAX, at, Relaxed, Relaxed).is_ok()
+}
+
+/// Ends the request for frame `at`, if it is still the one waited for.
+/// `false` if it was ended already or another has been made since; that
+/// one is left as it is.
+fn photo_claim(slot: &std::sync::atomic::AtomicU64, at: u64) -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    at != u64::MAX && slot.compare_exchange(at, u64::MAX, Relaxed, Relaxed).is_ok()
+}
+
+/// The frame the photo frame `n` could be was asked of, if `n` is in its
+/// time: from that frame to [`PHOTO_WAIT`] presents past it. A request
+/// older than that is ended here.
+fn photo_target(slot: &std::sync::atomic::AtomicU64, n: u64) -> Option<u64> {
+    let at = slot.load(std::sync::atomic::Ordering::Relaxed);
+    if at == u64::MAX || n < at {
+        return None;
+    }
     if n - at > PHOTO_WAIT {
-        if PHOTO_AT.compare_exchange(at, u64::MAX, Relaxed, Relaxed).is_ok() {
+        if photo_claim(slot, at) {
             tracing::warn!(
                 "photo: not taken, no picture could be read back in {PHOTO_WAIT} presents"
             );
         }
-        return false;
+        return None;
     }
-    true
+    Some(at)
+}
+
+/// Whether frame `n` is to be a photo ([`photo`]).
+fn photo_due(n: u64) -> bool {
+    photo_target(&PHOTO_AT, n).is_some()
 }
 
 /// Whether frame `n` is saved: a photo ([`photo`]) or for the capture folder.
@@ -573,8 +607,8 @@ pub(crate) fn save_read_back(
     footprint: &D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
 ) {
     let f = footprint.Footprint;
-    let photo = photo_due(frame)
-        && PHOTO_AT.swap(u64::MAX, std::sync::atomic::Ordering::Relaxed) != u64::MAX;
+    // The request seen due is the one ended: a later one stays.
+    let photo = photo_target(&PHOTO_AT, frame).is_some_and(|at| photo_claim(&PHOTO_AT, at));
     if photo {
         let mut data = std::ptr::null_mut();
         // SAFETY: the copy finished (every submission is waited for); the
@@ -1885,8 +1919,52 @@ mod probe_shape_tests {
 
 #[cfg(test)]
 mod tests {
-    use super::{Texel, photo_rows, png};
+    use super::{PHOTO_WAIT, Texel, photo_claim, photo_request, photo_rows, photo_target, png};
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
     use windows::Win32::Graphics::Dxgi::Common::*;
+
+    #[test]
+    fn a_second_photo_before_the_first_is_saved_is_refused() {
+        let slot = AtomicU64::new(u64::MAX);
+        assert!(photo_request(&slot, 12));
+        // The first is still waited for: the second is not taken, and
+        // the first keeps its frame.
+        assert!(!photo_request(&slot, 13));
+        assert_eq!(slot.load(Relaxed), 12);
+        assert_eq!(photo_target(&slot, 11), None);
+        assert_eq!(photo_target(&slot, 12), Some(12));
+        assert!(photo_claim(&slot, 12));
+        // Saved once: a second read back of the same frame saves nothing.
+        assert_eq!(photo_target(&slot, 12), None);
+        assert!(!photo_claim(&slot, 12));
+        // And the next request is taken again.
+        assert!(photo_request(&slot, 20));
+    }
+
+    #[test]
+    fn a_photo_asked_for_between_the_due_check_and_the_claim_stays() {
+        let slot = AtomicU64::new(u64::MAX);
+        assert!(photo_request(&slot, 12));
+        // The saving thread sees frame 12 due...
+        let seen = photo_target(&slot, 12).unwrap();
+        // ...then the request is ended elsewhere and a new one is made...
+        assert!(photo_claim(&slot, 12));
+        assert!(photo_request(&slot, 40));
+        // ...so the saving thread's claim fails and the new one is whole.
+        assert!(!photo_claim(&slot, seen));
+        assert_eq!(slot.load(Relaxed), 40);
+        assert_eq!(photo_target(&slot, 40), Some(40));
+    }
+
+    #[test]
+    fn a_photo_never_read_back_is_given_up_and_frees_the_slot() {
+        let slot = AtomicU64::new(u64::MAX);
+        assert!(photo_request(&slot, 12));
+        assert_eq!(photo_target(&slot, 12 + PHOTO_WAIT), Some(12));
+        assert_eq!(photo_target(&slot, 12 + PHOTO_WAIT + 1), None);
+        assert_eq!(slot.load(Relaxed), u64::MAX);
+        assert!(photo_request(&slot, 60));
+    }
 
     #[test]
     fn texels_give_red_green_blue() {
