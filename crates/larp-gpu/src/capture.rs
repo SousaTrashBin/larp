@@ -301,6 +301,13 @@ impl PhotoSlot {
     /// Whether frame `n` is in the time of the photo asked for: from its
     /// frame to [`PHOTO_WAIT`] presents past it. A request older than
     /// that is given up here.
+    ///
+    /// The wait is not for a copy to come back: the present that finds a
+    /// frame due records the read-back, runs it and saves it before it
+    /// returns (`Host::present`, [`save_read_back`]), so a slow card makes
+    /// that present late and the count does not move meanwhile. A request
+    /// is only given up after this many presents in a row could make no
+    /// read-back at all, and that is said in the log.
     fn due(&self, n: u64) -> bool {
         let mut state = self.state();
         let PhotoState::Asked { at, .. } = *state else { return false };
