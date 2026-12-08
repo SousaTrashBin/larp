@@ -249,14 +249,94 @@ pub(crate) fn frame_drew(frame: u64, drawn: u64) {
     }
 }
 
-/// The frame a photo is to be taken of ([`photo`]), `u64::MAX` for none.
-/// One photo at a time: a request is taken only while this is `u64::MAX`
-/// ([`photo_request`]), and whoever ends one clears exactly the frame it
-/// saw ([`photo_claim`]), so a request made in between is never cleared
-/// for another's picture.
-static PHOTO_AT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
-/// The folder photos go to ([`photo`]).
-static PHOTO_FOLDER: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
+/// Where the one photo there can be at a time stands ([`PhotoSlot`]).
+#[derive(Debug, PartialEq, Eq)]
+enum PhotoState {
+    /// None asked for: a request is taken.
+    Idle,
+    /// Asked for of frame `at`, to be saved in `folder`.
+    Asked { at: u64, folder: PathBuf },
+    /// Its picture was read back and is being written ([`PhotoWriting`]).
+    Writing,
+}
+
+/// The photo asked for ([`photo`]), one at a time, from the request to the
+/// end of its write. The frame and the folder are one value under one
+/// lock, so the picture read back for a request is saved in that
+/// request's folder and no other; and a request is refused until the one
+/// before it is on disk, so there is never more than one picture's raw
+/// and encoded bytes alive.
+struct PhotoSlot(std::sync::Mutex<PhotoState>);
+
+/// Held while a photo is written; the slot takes a request again when it
+/// is dropped, however the write ended.
+struct PhotoWriting<'a>(&'a PhotoSlot);
+
+impl Drop for PhotoWriting<'_> {
+    fn drop(&mut self) {
+        *self.0.state() = PhotoState::Idle;
+    }
+}
+
+impl PhotoSlot {
+    const fn new() -> Self {
+        Self(std::sync::Mutex::new(PhotoState::Idle))
+    }
+
+    fn state(&self) -> std::sync::MutexGuard<'_, PhotoState> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Asks for a photo of frame `at`, saved in `folder`. `false`, and
+    /// nothing changes, while another is waited for or written.
+    fn request(&self, at: u64, folder: PathBuf) -> bool {
+        let mut state = self.state();
+        if *state != PhotoState::Idle {
+            return false;
+        }
+        *state = PhotoState::Asked { at, folder };
+        true
+    }
+
+    /// Whether frame `n` is in the time of the photo asked for: from its
+    /// frame to [`PHOTO_WAIT`] presents past it. A request older than
+    /// that is given up here.
+    fn due(&self, n: u64) -> bool {
+        let mut state = self.state();
+        let PhotoState::Asked { at, .. } = *state else { return false };
+        if n < at {
+            return false;
+        }
+        if n - at > PHOTO_WAIT {
+            *state = PhotoState::Idle;
+            tracing::warn!("photo: not taken, no picture could be read back in {PHOTO_WAIT} presents");
+            return false;
+        }
+        true
+    }
+
+    /// Takes the photo frame `n` is due for ([`PhotoSlot::due`]): the
+    /// folder of that request, and the hold on the slot for its write.
+    /// `None` if `n` is not its frame or it was taken already.
+    fn claim(&self, n: u64) -> Option<(PathBuf, PhotoWriting<'_>)> {
+        if !self.due(n) {
+            return None;
+        }
+        let mut state = self.state();
+        // (Asked for of a frame in time still: only `due` and this end a
+        // request, and a new one is not taken before this one is ended.)
+        let PhotoState::Asked { at, .. } = *state else { return None };
+        if n < at {
+            return None;
+        }
+        let PhotoState::Asked { folder, .. } = std::mem::replace(&mut *state, PhotoState::Writing) else {
+            return None;
+        };
+        Some((folder, PhotoWriting(self)))
+    }
+}
+
+static PHOTO: PhotoSlot = PhotoSlot::new();
 /// Presents a photo waits past its frame for a picture it can save,
 /// before it is given up.
 const PHOTO_WAIT: u64 = 30;
@@ -268,55 +348,16 @@ const PHOTO_WAIT: u64 = 30;
 /// console's photo store.
 ///
 /// `false`, and nothing changes, while an earlier photo is still to be
-/// saved: the caller must not tell the title this one was taken.
+/// saved or is being written: the caller must not tell the title this one
+/// was taken.
 #[must_use]
 pub fn photo(folder: PathBuf) -> bool {
-    // Held over the request, so the folder is always the taken request's.
-    let mut to = PHOTO_FOLDER.lock().unwrap_or_else(|e| e.into_inner());
-    if !photo_request(&PHOTO_AT, crate::queue::presented() + 2) {
-        return false;
-    }
-    *to = Some(folder);
-    true
-}
-
-/// Asks for a photo of frame `at`. `false` if one is already waited for,
-/// which is left as it is.
-fn photo_request(slot: &std::sync::atomic::AtomicU64, at: u64) -> bool {
-    use std::sync::atomic::Ordering::Relaxed;
-    slot.compare_exchange(u64::MAX, at, Relaxed, Relaxed).is_ok()
-}
-
-/// Ends the request for frame `at`, if it is still the one waited for.
-/// `false` if it was ended already or another has been made since; that
-/// one is left as it is.
-fn photo_claim(slot: &std::sync::atomic::AtomicU64, at: u64) -> bool {
-    use std::sync::atomic::Ordering::Relaxed;
-    at != u64::MAX && slot.compare_exchange(at, u64::MAX, Relaxed, Relaxed).is_ok()
-}
-
-/// The frame the photo frame `n` could be was asked of, if `n` is in its
-/// time: from that frame to [`PHOTO_WAIT`] presents past it. A request
-/// older than that is ended here.
-fn photo_target(slot: &std::sync::atomic::AtomicU64, n: u64) -> Option<u64> {
-    let at = slot.load(std::sync::atomic::Ordering::Relaxed);
-    if at == u64::MAX || n < at {
-        return None;
-    }
-    if n - at > PHOTO_WAIT {
-        if photo_claim(slot, at) {
-            tracing::warn!(
-                "photo: not taken, no picture could be read back in {PHOTO_WAIT} presents"
-            );
-        }
-        return None;
-    }
-    Some(at)
+    PHOTO.request(crate::queue::presented() + 2, folder)
 }
 
 /// Whether frame `n` is to be a photo ([`photo`]).
 fn photo_due(n: u64) -> bool {
-    photo_target(&PHOTO_AT, n).is_some()
+    PHOTO.due(n)
 }
 
 /// Whether frame `n` is saved: a photo ([`photo`]) or for the capture folder.
@@ -461,11 +502,19 @@ fn photo_stamp() -> String {
     )
 }
 
-/// Saves the photo [`photo`] asked for from rows read back: whole, in a
-/// thread of its own.
-fn save_photo(width: u32, height: u32, pitch: usize, format: DXGI_FORMAT, rows: &[u8]) {
-    let folder = PHOTO_FOLDER.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    let Some(folder) = folder else { return };
+/// Saves the photo [`photo`] asked for from rows read back, in `folder`,
+/// the request's own: whole, in a thread of its own. `writing` is held
+/// until the file is written or given up, and only then is another photo
+/// taken.
+fn save_photo(
+    folder: PathBuf,
+    writing: PhotoWriting<'static>,
+    width: u32,
+    height: u32,
+    pitch: usize,
+    format: DXGI_FORMAT,
+    rows: &[u8],
+) {
     let Some(texel) = Texel::of(format) else {
         tracing::warn!(
             format = format.0,
@@ -481,6 +530,9 @@ fn save_photo(width: u32, height: u32, pitch: usize, format: DXGI_FORMAT, rows: 
     }
     let raw = photo_rows(width, height, pitch, texel, rows);
     let write = move || {
+        // Dropped at the end of the write, or with the closure if no
+        // thread could be started.
+        let _writing = writing;
         let path = folder.join(format!("photo_{}.png", photo_stamp()));
         let written = std::fs::create_dir_all(&folder)
             .and_then(|()| std::fs::write(&path, png(width, height, &raw)));
@@ -607,9 +659,9 @@ pub(crate) fn save_read_back(
     footprint: &D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
 ) {
     let f = footprint.Footprint;
-    // The request seen due is the one ended: a later one stays.
-    let photo = photo_target(&PHOTO_AT, frame).is_some_and(|at| photo_claim(&PHOTO_AT, at));
-    if photo {
+    // The request and its folder are taken together, and the slot is held
+    // until the write ends: a mapping that fails lets it go at once.
+    if let Some((folder, writing)) = PHOTO.claim(frame) {
         let mut data = std::ptr::null_mut();
         // SAFETY: the copy finished (every submission is waited for); the
         // mapping spans the footprint's rows.
@@ -620,7 +672,7 @@ pub(crate) fn save_read_back(
             }
             let len = f.RowPitch as usize * f.Height as usize;
             let rows = std::slice::from_raw_parts(data.cast::<u8>(), len);
-            save_photo(f.Width, f.Height, f.RowPitch as usize, f.Format, rows);
+            save_photo(folder, writing, f.Width, f.Height, f.RowPitch as usize, f.Format, rows);
             buffer.Unmap(0, None);
         }
         // A frame the capture folder wants as well is saved there too.
@@ -1919,51 +1971,58 @@ mod probe_shape_tests {
 
 #[cfg(test)]
 mod tests {
-    use super::{PHOTO_WAIT, Texel, photo_claim, photo_request, photo_rows, photo_target, png};
-    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    use super::{PHOTO_WAIT, PhotoSlot, PhotoState, Texel, photo_rows, png};
+    use std::path::PathBuf;
     use windows::Win32::Graphics::Dxgi::Common::*;
 
     #[test]
-    fn a_second_photo_before_the_first_is_saved_is_refused() {
-        let slot = AtomicU64::new(u64::MAX);
-        assert!(photo_request(&slot, 12));
+    fn a_second_photo_before_the_first_is_read_back_is_refused() {
+        let slot = PhotoSlot::new();
+        assert!(slot.request(12, PathBuf::from("a")));
         // The first is still waited for: the second is not taken, and
-        // the first keeps its frame.
-        assert!(!photo_request(&slot, 13));
-        assert_eq!(slot.load(Relaxed), 12);
-        assert_eq!(photo_target(&slot, 11), None);
-        assert_eq!(photo_target(&slot, 12), Some(12));
-        assert!(photo_claim(&slot, 12));
-        // Saved once: a second read back of the same frame saves nothing.
-        assert_eq!(photo_target(&slot, 12), None);
-        assert!(!photo_claim(&slot, 12));
-        // And the next request is taken again.
-        assert!(photo_request(&slot, 20));
+        // the first keeps its frame and its folder.
+        assert!(!slot.request(13, PathBuf::from("b")));
+        assert_eq!(*slot.state(), PhotoState::Asked { at: 12, folder: PathBuf::from("a") });
+        assert!(!slot.due(11));
+        assert!(slot.claim(11).is_none());
+        assert!(slot.due(12));
     }
 
+    /// The interleaving of larpcity/larp#3197's review: A is read back,
+    /// and B is asked for before A's file is written. B is refused until
+    /// then, so A's picture goes to A's folder and B's to B's, and only
+    /// one picture's bytes are alive at a time.
     #[test]
-    fn a_photo_asked_for_between_the_due_check_and_the_claim_stays() {
-        let slot = AtomicU64::new(u64::MAX);
-        assert!(photo_request(&slot, 12));
-        // The saving thread sees frame 12 due...
-        let seen = photo_target(&slot, 12).unwrap();
-        // ...then the request is ended elsewhere and a new one is made...
-        assert!(photo_claim(&slot, 12));
-        assert!(photo_request(&slot, 40));
-        // ...so the saving thread's claim fails and the new one is whole.
-        assert!(!photo_claim(&slot, seen));
-        assert_eq!(slot.load(Relaxed), 40);
-        assert_eq!(photo_target(&slot, 40), Some(40));
+    fn a_photo_asked_for_while_another_is_written_is_refused_and_each_keeps_its_folder() {
+        let slot = PhotoSlot::new();
+        assert!(slot.request(12, PathBuf::from("a")));
+        let (folder, writing) = slot.claim(12).expect("frame 12 is A's");
+        assert_eq!(folder, PathBuf::from("a"));
+        // A is being written: nothing is due, B is not taken, and a
+        // second read back of the same frame saves nothing.
+        assert_eq!(*slot.state(), PhotoState::Writing);
+        assert!(!slot.request(13, PathBuf::from("b")));
+        assert!(!slot.due(12));
+        assert!(slot.claim(12).is_none());
+        assert_eq!(*slot.state(), PhotoState::Writing);
+        // A's write ends (however it ended): B is taken, with its own folder.
+        drop(writing);
+        assert_eq!(*slot.state(), PhotoState::Idle);
+        assert!(slot.request(40, PathBuf::from("b")));
+        assert!(slot.claim(39).is_none());
+        let (folder, _writing) = slot.claim(40).expect("frame 40 is B's");
+        assert_eq!(folder, PathBuf::from("b"));
     }
 
     #[test]
     fn a_photo_never_read_back_is_given_up_and_frees_the_slot() {
-        let slot = AtomicU64::new(u64::MAX);
-        assert!(photo_request(&slot, 12));
-        assert_eq!(photo_target(&slot, 12 + PHOTO_WAIT), Some(12));
-        assert_eq!(photo_target(&slot, 12 + PHOTO_WAIT + 1), None);
-        assert_eq!(slot.load(Relaxed), u64::MAX);
-        assert!(photo_request(&slot, 60));
+        let slot = PhotoSlot::new();
+        assert!(slot.request(12, PathBuf::from("a")));
+        assert!(slot.due(12 + PHOTO_WAIT));
+        assert!(!slot.due(12 + PHOTO_WAIT + 1));
+        assert_eq!(*slot.state(), PhotoState::Idle);
+        assert!(slot.claim(12 + PHOTO_WAIT + 1).is_none());
+        assert!(slot.request(60, PathBuf::from("b")));
     }
 
     #[test]
