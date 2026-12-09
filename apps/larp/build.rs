@@ -145,7 +145,19 @@ fn compile(
 ) -> Result<(), String> {
     let part = to.with_extension("dxil.part");
     let mut command = Command::new(dxc);
-    command.args(["-nologo", "-T", profile, "-E", "main", "-HV", "2021", opt_flag, "-Qstrip_reflect", "-Qstrip_debug"]);
+    command.args([
+        "-nologo",
+        "-T",
+        profile,
+        "-E",
+        "main",
+        "-HV",
+        "2021",
+        "-enable-16bit-types",
+        opt_flag,
+        "-Qstrip_reflect",
+        "-Qstrip_debug",
+    ]);
     if let Some(size) = heap_size {
         // No -validator-version pin: dxc 1.8 (the current Windows SDK) rejects
         // 1.9, and the DXIL it emits is what every existing replacement uses.
@@ -200,6 +212,16 @@ fn replacements() {
     std::fs::create_dir_all(&out).unwrap_or_else(|e| panic!("{}: {e}", out.display()));
     let mut include = None;
     newest_include(&shaders, &mut include);
+    // The build script is an input like an include: an output older than it is
+    // rebuilt, so a compile-flag change (`-enable-16bit-types`) does not keep stale DXIL.
+    include = include.max(modified(&Path::new(env!("CARGO_MANIFEST_DIR")).join("build.rs")));
+    // A shader that reads LARP_RT_COUNTS is built again when the diagnostics feature (which
+    // defines it, `compile`) is switched: the stamp keeps the last build's choice. Outside
+    // `target/shader-replace`, so `shader_replace::read` never sees it as a shader file.
+    let rt_counts_enabled = std::env::var_os("CARGO_FEATURE_DIAGNOSTICS").is_some();
+    let rt_counts_stamp = repo.join("target").join(".shader-replace-rt-counts");
+    let rt_counts_tag = if rt_counts_enabled { "1" } else { "0" };
+    let rt_counts_changed = std::fs::read_to_string(&rt_counts_stamp).ok().as_deref() != Some(rt_counts_tag);
     let mut failed: Vec<String> = Vec::new();
     let mut jobs: Vec<(&Path, PathBuf, &'static str, Option<u32>, &'static str, Option<&'static str>)> = Vec::new();
     for path in &files {
@@ -227,6 +249,7 @@ fn replacements() {
         }
         let source = std::fs::read_to_string(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
         let uses_layout = source.lines().any(|line| line.trim() == "#include \"view_heap_layout.hlsli\"");
+        let uses_rt_counts = source.contains("LARP_RT_COUNTS");
         let needs_nvidia_od = name == "191ecaed66eea3b1.compute";
         // The final pass without its vignette (`LARP_VIGNETTE=off` loads it; after jaxe).
         let no_vignette = name == "7c649c422f6208e4.pixel";
@@ -249,7 +272,9 @@ fn replacements() {
         for (dir, heap_size, opt_flag, define) in variants {
             std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
             let to = dir.join(format!("{name}.dxil"));
-            if modified(&to).is_some_and(|made| Some(made) >= from && Some(made) >= include) {
+            if !(uses_rt_counts && rt_counts_changed)
+                && modified(&to).is_some_and(|made| Some(made) >= from && Some(made) >= include)
+            {
                 continue;
             }
             jobs.push((path.as_path(), to, profile, heap_size, opt_flag, define));
@@ -283,4 +308,7 @@ fn replacements() {
         failed.extend(compile_failed.into_iter().map(|(_, e)| e));
     }
     assert!(failed.is_empty(), "replacement shaders:\n{}", failed.join("\n"));
+    if rt_counts_changed {
+        let _ = std::fs::write(&rt_counts_stamp, rt_counts_tag);
+    }
 }
