@@ -2990,6 +2990,13 @@ fn say_drained() {
 /// on AMD GPUs unless `LARP_AMD_GLASS_PREPASS=1`.
 const AMD_GLASS_PREPASS: &str = "cad3ecfdcdcf2a7d";
 
+/// The title's heat-haze pass (the shimmer drawn over hot air): left out by default on every card,
+/// as Darner does, where route passes with it running showed shadows flickering here and there
+/// and none with it left out. Ported from Darner (TrustNo1, git.gtahub.st/trustno1/Darner,
+/// `d99a4b121`, GPL-3.0-or-later): its `DARNER_LEAVE_OUT` default. Program hashes are made the
+/// same way in both (the container's BLAKE3, 16 hex digits). `LARP_HEAT_HAZE=1` keeps it.
+const HEAT_HAZE: &str = "731a39171b568298";
+
 /// Parses `LARP_LEAVE_OUT` hashes (with an optional `0x` prefix) and invalid entries.
 fn parse_leave_out(value: Option<&str>) -> (Vec<String>, Vec<String>) {
     let mut hashes = Vec::new();
@@ -3096,6 +3103,31 @@ fn amd_leave_out() -> &'static [String] {
     })
 }
 
+/// Whether the heat-haze pass is left out of a pipeline of these shader hashes: unless kept
+/// (`LARP_HEAT_HAZE=1`, [`heat_haze_kept`]), any pipeline [`HEAT_HAZE`] is a stage of.
+fn heat_haze_left_out_of<'a>(kept: bool, mut hashes: impl Iterator<Item = &'a str>) -> bool {
+    !kept && hashes.any(|h| h.eq_ignore_ascii_case(HEAT_HAZE))
+}
+
+/// `LARP_HEAT_HAZE=1` (or `on`, `true`, `yes`) keeps the heat-haze pass ([`HEAT_HAZE`]).
+fn heat_haze_kept(value: Option<&str>) -> bool {
+    value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+}
+
+fn heat_haze_left_out(shaders: &[Arc<Shader>]) -> bool {
+    static KEPT: OnceLock<bool> = OnceLock::new();
+    let kept = *KEPT.get_or_init(|| {
+        let kept = heat_haze_kept(std::env::var("LARP_HEAT_HAZE").ok().as_deref());
+        tracing::info!(
+            kept,
+            "pipelines: the heat-haze pass (731a39171b568298) is {} (LARP_HEAT_HAZE=1 keeps it; Darner leaves it out: shadows flickered with it running)",
+            if kept { "kept" } else { "left out" }
+        );
+        kept
+    });
+    heat_haze_left_out_of(kept, shaders.iter().map(|s| s.hash.as_str()))
+}
+
 fn left_out(shaders: &[Arc<Shader>]) -> Option<&'static str> {
     if !leave_out().is_empty() && shaders.iter().any(|s| leave_out().contains(&s.hash)) {
         return Some("named in LARP_LEAVE_OUT");
@@ -3105,6 +3137,9 @@ fn left_out(shaders: &[Arc<Shader>]) -> Option<&'static str> {
     }
     if amd_glass_left_out(shaders) {
         return Some("AMD amdxc64 breakable-glass prepass crash workaround (LARP_AMD_GLASS_PREPASS=1 keeps it)");
+    }
+    if heat_haze_left_out(shaders) {
+        return Some("heat-haze pass: shadows flickered with it running (from Darner; LARP_HEAT_HAZE=1 keeps it)");
     }
     None
 }
@@ -4639,7 +4674,23 @@ mod tests {
 
 #[cfg(test)]
 mod leave_out_tests {
-    use super::parse_leave_out;
+    use super::{heat_haze_kept, heat_haze_left_out_of, parse_leave_out};
+
+    #[test]
+    fn the_heat_haze_pass_is_left_out_unless_kept() {
+        let haze = ["0123456789abcdef", "731A39171B568298"];
+        let other = ["0123456789abcdef", "cad3ecfdcdcf2a7d"];
+        assert!(heat_haze_left_out_of(false, haze.into_iter()), "any stage, any case");
+        assert!(!heat_haze_left_out_of(true, haze.into_iter()), "LARP_HEAT_HAZE=1 keeps it");
+        assert!(!heat_haze_left_out_of(false, other.into_iter()), "other pipelines are made");
+        for on in ["1", " on ", "TRUE", "yes"] {
+            assert!(heat_haze_kept(Some(on)), "{on:?}");
+        }
+        for off in ["0", "", "off", "2"] {
+            assert!(!heat_haze_kept(Some(off)), "{off:?}");
+        }
+        assert!(!heat_haze_kept(None), "left out by default");
+    }
 
     #[test]
     fn parses_prefixed_and_unprefixed_hashes_case_insensitively() {
