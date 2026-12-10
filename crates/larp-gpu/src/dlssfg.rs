@@ -101,6 +101,10 @@ use crate::dlss::{Map, Params, init_result_text, result_text, succeeded};
 use crate::host::{Host, HostList, transition};
 use crate::object::This;
 
+#[path = "steady.rs"]
+pub(crate) mod steady;
+pub use steady::{ask as ask_target, holds as target_holds, status as target_status};
+
 /// `NVSDK_NGX_Feature_FrameGeneration`.
 const NGX_FEATURE_FRAME_GENERATION: i32 = 11;
 
@@ -308,6 +312,9 @@ pub fn status() -> String {
     if asked == 0 {
         return String::new();
     }
+    if steady::generator_changed() {
+        return steady::NEXT_RESTART.into();
+    }
     if let Some(said) = crate::slfg::status() {
         return said;
     }
@@ -358,9 +365,9 @@ pub(crate) fn fsr_version_made() -> Option<String> {
     held(&FSR_RUNS).clone()
 }
 
-/// What was asked for.
+/// What was asked for; the steady pacer's choice while it holds.
 fn asked() -> u32 {
-    ASKED.load(Relaxed)
+    if steady::holds() { steady::auto_count() } else { ASKED.load(Relaxed) }
 }
 
 /// The generator asked for, and the count asked for within what it offers.
@@ -2421,6 +2428,10 @@ pub(crate) fn present(
         return aside(p, failed);
     }
     let outputs = if amd_presenter { 0 } else { each as usize };
+    if steady::on() {
+        // Those of the frames before still wait to be shown.
+        p.pictures = steady::free_set();
+    }
     let Some(pictures) = p.pictures_for(size, format, outputs, over) else {
         give_up(
             generator,
@@ -2769,6 +2780,10 @@ pub(crate) fn present(
         // The title's picture is in ours: shown from there, once.
         p.anew = true;
         p.earlier = None;
+        if steady::on() {
+            steady::push(host, (p.swap_chain.clone(), window, format), pictures, (p.fence.clone(), p.sent), 0, now);
+            return true;
+        }
         drop(presenting);
         let _chain = held(&PRESENT_CHAIN);
         let mut p_lock = held(&PRESENTING);
@@ -2822,6 +2837,13 @@ pub(crate) fn present(
         return false;
     }
     GENERATED[generator.index()].fetch_add(u64::from(each), Relaxed);
+    if steady::on() {
+        steady::push(host, (p.swap_chain.clone(), window, format), pictures, (p.fence.clone(), p.sent), each, now);
+        drop(presenting);
+        #[cfg(windows)]
+        crate::antilag::end_of_frame();
+        return true;
+    }
     drop(presenting);
     let _chain = held(&PRESENT_CHAIN);
     let mut p_lock = held(&PRESENTING);
@@ -2869,6 +2891,7 @@ pub(crate) fn amd_presents_generated() -> bool {
 /// The swap chain's buffers are about to be made again: nothing of ours
 /// waits to be shown, and no list of ours that names a buffer still runs.
 pub(crate) fn before_resize() {
+    steady::stop_and_wait();
     let (fence, sent, event) = {
         let mut presenting = held(&PRESENTING);
         let Some(p) = presenting.as_mut() else { return };
