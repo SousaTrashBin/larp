@@ -204,6 +204,35 @@ fn stats() -> &'static Mutex<Stats> {
     STATS.get_or_init(Mutex::default)
 }
 
+/// The bias of one of the title's static samplers (`crate::pipeline::host`),
+/// with the switch's offset on it, kept as [`adjust`] keeps a sampler (comparison,
+/// min/max, flat LOD range, point). The title's samplers are mostly the console's
+/// immediate samplers, which become static samplers of its root signatures, so
+/// without this `auto` / `auto-soft` reach few of its textures. The ratio is the
+/// one taken at the last frame reset or upscaler dispatch, else the size the
+/// settings ask while an external upscaler is asked: pipelines are made before
+/// the first frame reset. The bias is fixed into the pipeline (its root
+/// signature, which names the cached blob): a later change of upscaler mode is
+/// taken at the next start.
+pub(crate) fn static_bias(desc: D3D12_SAMPLER_DESC) -> f32 {
+    let mode = mode();
+    if mode == Mode::Off {
+        return desc.MipLODBias;
+    }
+    let ratio = render_ratio().or_else(crate::dlss::asked_ratio);
+    let offset = offset(mode, ratio);
+    static SAID: AtomicBool = AtomicBool::new(false);
+    if !SAID.swap(true, Relaxed) {
+        tracing::info!(
+            "LARP_MIP_BIAS: {}; static samplers (the title's immediate samplers) at offset {:+.3} (render/display {})",
+            describe(mode),
+            offset,
+            ratio.map_or("n/a, upscaler off".to_string(), |r| format!("{r:.3}"))
+        );
+    }
+    apply(desc, offset).0.MipLODBias
+}
+
 /// The sampler the title made, with the switch's offset on its bias. Off (the
 /// default): `desc` as it came, at the cost of one `OnceLock` read.
 pub(crate) fn adjust(desc: D3D12_SAMPLER_DESC) -> D3D12_SAMPLER_DESC {

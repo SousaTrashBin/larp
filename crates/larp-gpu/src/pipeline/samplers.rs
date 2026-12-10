@@ -102,6 +102,12 @@ pub(crate) fn prime(device: &ID3D12Device) {
 /// For a sampler not in [`TITLE`] the place is this run's own, and so is the
 /// name: a later run never reads the blob. Call before the root signature is
 /// made.
+/// Whether the title's samplers were made in their fixed order ([`prime`]):
+/// a static sampler not in [`TITLE`] then costs its pipelines their cached blobs.
+pub(crate) fn primed() -> bool {
+    MADE.get().is_some()
+}
+
 pub(crate) fn places(device: &ID3D12Device, samplers: &[StaticSampler]) -> Vec<u8> {
     let mut name = ordered_places(device, samplers);
     name.extend(raised_tag(samplers, crate::sampler::anisotropy_floor()));

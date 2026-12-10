@@ -299,6 +299,16 @@ pub fn external_active() -> bool {
     NOT_USED.get().is_none() && upscaler_of(asked_for()) != OWN
 }
 
+/// The render size over the output size the settings ask while an external
+/// upscaler (DLSS, FSR, DittoSR, XeSS) is asked and can answer, before the title's
+/// frame reset takes it ([`resetting`]): for [`crate::mip_bias::static_bias`].
+pub(crate) fn asked_ratio() -> Option<f32> {
+    let asked = asked_for();
+    let ratio = f32::from_bits(asked as u32);
+    (wanted() && NOT_USED.get().is_none() && upscaler_of(asked) != OWN && ratio.is_finite() && ratio > 0.0)
+        .then_some(ratio)
+}
+
 /// The title's frame reset is about to set its output and render size, the
 /// first thing it makes again: what is asked is taken from here on.
 pub fn resetting() {
