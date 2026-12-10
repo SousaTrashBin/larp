@@ -986,6 +986,75 @@ mod gpu {
         ]
     }
 
+    /// The RDNA float forms (`LARP_RDNA_FLOAT`) give, on the hardware adapter, the
+    /// same bits as the spelled-out forms they replace, signed zeros, NaN,
+    /// infinities and denormals included; the legacy product (opt-in) differs
+    /// only in the sign of a zero. Hardware alone: WARP is not RDNA, and on a
+    /// non-AMD card the forms are not used (the test then only reports).
+    #[test]
+    fn rdna_float_forms_match_the_spelled_out_ones_on_the_card() {
+        use super::super::{lower::TEST_RDNA, rdna};
+        let values: [u32; 16] = [
+            0x0000_0000, 0x8000_0000, 0x3F80_0000, 0xBF80_0000, 0x3F00_0000, 0xBF00_0000,
+            0x7F80_0000, 0xFF80_0000, 0x7FC0_0000, 0x0000_0001, 0x8000_0001, 0x7149_F2CA,
+            0x8DA2_4260, 0x3F7F_FFFF, 0xB2AB_CC77, 0x4B80_0001,
+        ];
+        let mut pairs = Vec::new();
+        for &a in &values {
+            for &b in &values {
+                pairs.push([a, b, 0, 0]);
+            }
+        }
+        let built = |bits: u32, body: &[u32]| {
+            TEST_RDNA.set(Some(bits));
+            let shader = build_valu_cs(body);
+            TEST_RDNA.set(None);
+            shader
+        };
+        let on_card = |shader: &HostShader, cases: &[[u32; 4]]| {
+            let mut out = Vec::new();
+            run_cases(shader, cases, |backend, _, got| {
+                if backend == "hardware" {
+                    out.push(got);
+                }
+            });
+            out
+        };
+        // v_max_f32 / v_min_f32 v0, v1, v2; v_med3_f32 v0, v1, 0.0, 1.0 (and 1.0, -0.5);
+        // v_fract_f32 v0, v1.
+        let forms: [(&str, Vec<u32>, u32); 5] = [
+            ("v_max_f32", vec![vop2(0x10, 0, vgpr(1), 2)], rdna::MAX_MIN),
+            ("v_min_f32", vec![vop2(0x0F, 0, vgpr(1), 2)], rdna::MAX_MIN),
+            ("v_med3_f32 0 1", vop3(0x157, 0, vgpr(1), 128, 242).to_vec(), rdna::MED3),
+            ("v_med3_f32 1 -0.5", vop3(0x157, 0, 242, vgpr(1), 241).to_vec(), rdna::MED3),
+            ("v_fract_f32", vec![vop1(0x20, 0, vgpr(1))], rdna::FRACT),
+        ];
+        for (name, body, bit) in forms {
+            let spelled = on_card(&built(0, &body), &pairs);
+            let native = on_card(&built(bit, &body), &pairs);
+            for ((case, want), got) in pairs.iter().zip(&spelled).zip(&native) {
+                assert_eq!(
+                    got, want,
+                    "{name}({:#010x}, {:#010x}): RDNA form {got:#010x}, spelled out {want:#010x}",
+                    case[0], case[1]
+                );
+            }
+        }
+        // v_mul_legacy_f32 v0, 0.5, v1: the plain product under LEGACY; equal
+        // but for the sign of a zero.
+        let body = [vop2(0x07, 0, 240, 1)];
+        let spelled = on_card(&built(0, &body), &pairs);
+        let native = on_card(&built(rdna::LEGACY, &body), &pairs);
+        for ((case, want), got) in pairs.iter().zip(&spelled).zip(&native) {
+            let zeros = (got | want) & 0x7FFF_FFFF == 0;
+            assert!(
+                got == want || zeros,
+                "v_mul_legacy_f32(0.5, {:#010x}): RDNA form {got:#010x}, spelled out {want:#010x}",
+                case[0]
+            );
+        }
+    }
+
     /// Native DXIL `IMin`/`IMax`/`UMin`/`UMax` lowering for vector and scalar
     /// min/max/min3/max3/med3 instructions matches RDNA2 bit for bit (including SCC).
     #[test]

@@ -128,8 +128,48 @@ pub use sampler::StaticSampler;
 // LARP_HEAP_FIRST_LANE switch); the fork's `host_is_amd` and native-FP16 exports stay.
 pub use lower::{
     bvh_fences_enabled, coherent_views_enabled, heap_first_lane_enabled, host_is_amd, host_native16,
-    host_uses_wave32, set_host_amd, set_host_max_wave, set_host_native16,
+    host_uses_wave32, set_host_amd, set_host_max_wave, set_host_native16, set_host_rdna,
 };
+
+/// On an AMD RDNA host ([`set_host_rdna`]): which console float operations are
+/// emitted as the host's own single operation, whose RDNA instruction gives the
+/// console's result (`LARP_RDNA_FLOAT`, a bitmask of [`rdna`]; unset:
+/// [`rdna::EXACT`]). Nothing on other hosts. From wizard369op/wizardslop by way
+/// of Androtim/MiniXS (GPL-3.0-or-later).
+pub fn rdna_float() -> u32 {
+    static BITS: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *BITS.get_or_init(|| {
+        let value = std::env::var("LARP_RDNA_FLOAT").ok();
+        let parsed = value.as_deref().map(str::trim).and_then(|v| match v.strip_prefix("0x") {
+            Some(hex) => u32::from_str_radix(hex, 16).ok(),
+            None => v.parse().ok(),
+        });
+        parsed.map_or(rdna::EXACT, |n| n & rdna::ALL)
+    })
+}
+
+/// The bits of [`rdna_float`] in use on this host (0 off RDNA): for the shader cache key.
+pub fn host_rdna_float() -> u32 {
+    lower::host_rdna()
+}
+
+/// The bits of [`rdna_float`].
+pub mod rdna {
+    /// `v_max_f32` / `v_min_f32`: the host's FMax/FMin, without spelling out the
+    /// order of -0 and +0 (RDNA's instruction keeps it).
+    pub const MAX_MIN: u32 = 1;
+    /// `v_mul_legacy_f32`: the plain product where a factor is a finite number
+    /// (can give -0 for the console's +0; not exact, so not on by default).
+    pub const LEGACY: u32 = 2;
+    /// `v_med3_f32` between two constants: a clamp.
+    pub const MED3: u32 = 4;
+    /// `v_fract_f32`: the host's Frc as it is (RDNA's stops below 1.0).
+    pub const FRACT: u32 = 8;
+    /// The forms that give the console's results on RDNA: the default.
+    pub const EXACT: u32 = MAX_MIN | MED3 | FRACT;
+    /// Every form.
+    pub const ALL: u32 = 15;
+}
 pub use rect::rect_list_gs;
 pub use shader::{
     BYTES_IN_HEAP, CONSTANTS_IN_HEAP, CONSTANTS_REACH, MEMORY_FAULTS, MEMORY_PAGES, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SHIFT_STRUCTURE, SLOT_SHIFTS, SLOT_STRIDES,

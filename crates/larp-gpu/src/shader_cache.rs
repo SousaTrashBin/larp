@@ -90,6 +90,8 @@ pub(crate) fn build() -> &'static [u8; 32] {
             u8::from(larp_shader::emit::host_native16()),
             u8::from(larp_shader::emit::uniform_loads()),
             u8::from(larp_shader::emit::single_return()),
+            // The RDNA float forms in use (0 off RDNA).
+            larp_shader::emit::host_rdna_float() as u8,
         ]);
         // So are the switches a translation reads: without them here a
         // run with a translator switch set is served the translations an

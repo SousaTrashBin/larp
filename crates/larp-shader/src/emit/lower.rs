@@ -2775,6 +2775,35 @@ pub fn host_is_amd() -> bool {
     HOST_IS_AMD.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// Whether the host GPU is AMD RDNA (waves of 32 and 64 lanes), see [`set_host_rdna`].
+static HOST_RDNA: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(test)]
+thread_local! {
+    /// Per-thread test override for [`host_rdna`].
+    pub(super) static TEST_RDNA: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+}
+
+/// Tells the translator that the host's shaders run on AMD RDNA hardware, whose own
+/// instructions for some console float operations give the console's results
+/// ([`super::rdna_float`]; from wizard369op/wizardslop by way of Androtim/MiniXS).
+pub fn set_host_rdna(on: bool) {
+    HOST_RDNA.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The bits of [`super::rdna`] in use on this host: none off RDNA.
+pub(super) fn host_rdna() -> u32 {
+    #[cfg(test)]
+    if let Some(bits) = TEST_RDNA.get() {
+        return bits;
+    }
+    if HOST_RDNA.load(std::sync::atomic::Ordering::Relaxed) {
+        super::rdna_float()
+    } else {
+        0
+    }
+}
+
 // merge: the fork's own `heap_first_lane` (on for every AMD host) is upstream's final
 // `heap_first_lane_enabled` below (on for AMD outside Wine; on Windows they agree).
 
@@ -5776,6 +5805,11 @@ impl<'a> Lower<'a> {
     fn max_min(&mut self, max: bool, a: V, b: V) -> V {
         let c = self.cur;
         let r = self.binary(if max { 35 } else { 36 }, a, b);
+        // On RDNA the host's FMax/FMin is the card's v_max_f32/v_min_f32, which
+        // orders -0 below +0 itself.
+        if host_rdna() & super::rdna::MAX_MIN != 0 {
+            return r;
+        }
         let (ia, ib) = (self.as_int(a), self.as_int(b));
         let either = self.s.m.bin(c, Bin::Or, ia, ib);
         let magnitude = self.s.m.i32(0x7FFF_FFFF);
@@ -6125,6 +6159,26 @@ impl<'a> Lower<'a> {
     /// is the smallest number among them).
     fn med3(&mut self, a: V, b: V, third: V) -> V {
         let c = self.cur;
+        // Between two different constants: a clamp. A NaN gives the lower
+        // constant either way (the hardware's minimum of the three numbers).
+        if host_rdna() & super::rdna::MED3 != 0 {
+            let k = [a, b, third].map(|x| self.s.m.float_k(x));
+            let ordered = match k {
+                [None, Some(x), Some(y)] => Some((a, b, third, x, y)),
+                [Some(x), None, Some(y)] => Some((b, a, third, x, y)),
+                [Some(x), Some(y), None] => Some((third, a, b, x, y)),
+                _ => None,
+            };
+            if let Some((v, p, q, x, y)) = ordered
+                && !x.is_nan()
+                && !y.is_nan()
+                && x != y
+            {
+                let (low, high) = if x < y { (p, q) } else { (q, p) };
+                let t = self.binary(35, v, low);
+                return self.binary(36, t, high);
+            }
+        }
         let lo = self.binary(36, a, b);
         let hi = self.binary(35, a, b);
         let t = self.binary(36, hi, third);
@@ -6147,6 +6201,11 @@ impl<'a> Lower<'a> {
     fn fract(&mut self, a: V, threshold: f32, below_one: f32) -> V {
         let c = self.cur;
         let r = self.unary(22, a);
+        // RDNA's own v_fract_f32 stops below 1.0 itself (the 32-bit one; the
+        // 16-bit one is spelled out).
+        if host_rdna() & super::rdna::FRACT != 0 && below_one == f32::from_bits(0x3F7F_FFFF) {
+            return r;
+        }
         let limit = self.s.m.f32(threshold.to_bits());
         let k = self.s.m.f32(below_one.to_bits());
         let over = self.s.m.cmp(c, pred::OGE, r, limit);
@@ -6205,6 +6264,24 @@ impl<'a> Lower<'a> {
         let c = self.cur;
         if self.same_fsrc(inst, 0, 1) {
             return self.s.m.bin(c, Bin::Mul, a, a);
+        }
+        // Opt-in (`LARP_RDNA_FLOAT` bit 2): a product of two finite numbers is
+        // the plain one, and of one finite number and anything else the plain
+        // one unless the finite one is 0. Not exact: where a factor is -0 or
+        // the product of finite numbers underflows negative, the plain product
+        // is -0 where the console's is +0.
+        if host_rdna() & super::rdna::LEGACY != 0 {
+            let m = self.s.m.bin(c, Bin::Mul, a, b);
+            let (fa, fb) = (self.s.m.bounded(a, 12).is_some(), self.s.m.bounded(b, 12).is_some());
+            let not_zero = |l: &Self, x: V| l.s.m.float_k(x).is_some_and(|k| k != 0.0 && k.is_finite());
+            if (fa && fb) || not_zero(self, a) || not_zero(self, b) {
+                return m;
+            }
+            if fa || fb {
+                let zero = self.s.m.f32(0);
+                let z = self.s.m.cmp(c, pred::OEQ, if fa { a } else { b }, zero);
+                return self.s.m.select(c, z, zero, m);
+            }
         }
         let m = self.s.m.bin(c, Bin::Mul, a, b);
         let zero = self.s.m.f32(0);
@@ -19503,5 +19580,120 @@ mod panic_restore_tests {
             assert!(made_on());
         });
         assert!(!made_on());
+    }
+}
+
+#[cfg(test)]
+mod rdna_float_tests {
+    use super::TEST_RDNA;
+    use crate::emit::rdna;
+    use crate::native::{HwStage, NativeProgram, StageIo};
+    use crate::{io, ir, resource, structure};
+
+    const S_ENDPGM: u32 = 0xBF81_0000;
+    const ZERO: u16 = 128;
+    const HALF: u16 = 240;
+    const ONE: u16 = 242;
+    const V4: u16 = 256 + 4;
+
+    const fn vop1(op: u16, vdst: u8, src0: u16) -> u32 {
+        0x7E00_0000 | (vdst as u32) << 17 | (op as u32) << 9 | (src0 as u32 & 0x1FF)
+    }
+    const fn vop2(op: u8, vdst: u8, vsrc1: u8, src0: u16) -> u32 {
+        (op as u32) << 25 | (vdst as u32) << 17 | (vsrc1 as u32) << 9 | (src0 as u32 & 0x1FF)
+    }
+    const fn vop3(op: u16, vdst: u8, src0: u16, src1: u16, src2: u16) -> [u32; 2] {
+        [0xD400_0000 | (op as u32) << 16 | vdst as u32, src0 as u32 | (src1 as u32) << 9 | (src2 as u32) << 18]
+    }
+
+    /// A pixel program whose v4 is a float the translation cannot know (the
+    /// lane's number), then `body` on it, then v4 written to the target.
+    fn translate(bits: Option<u32>, body: &[u32]) -> Vec<u8> {
+        let mut words = Vec::new();
+        words.extend_from_slice(&vop3(0x365, 4, 193, 128, 128)); // v_mbcnt_lo_u32_b32 v4, -1, 0
+        words.push(vop1(0x006, 4, V4)); // v_cvt_f32_u32 v4, v4
+        words.extend_from_slice(body);
+        words.extend_from_slice(&[0xF800_180F, 0x0404_0404, S_ENDPGM]);
+        let native = NativeProgram {
+            stage: HwStage::Ps,
+            wave64: false,
+            vgprs: 8,
+            layout: Vec::new(),
+            used: Vec::new(),
+            io: StageIo::Ps {
+                inputs: Vec::new(),
+                input_addr: 0,
+                db_shader_control: 0,
+                cb_shader_mask: 0xf,
+                patches: Vec::new(),
+            },
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        let st = structure::structure(&p).expect("structure");
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
+        let stage_io = io::raise(&p, &native).expect("io::raise");
+        let target = super::SigElement {
+            name: "SV_Target".into(),
+            index: 0,
+            kind: 16,
+            comp: 9,
+            interp: 0,
+            row: Some(0),
+            col: 0,
+            cols: 4,
+            usage: 15,
+            half: false,
+        };
+        TEST_RDNA.set(bits);
+        let lowered = super::lower(&super::Parts {
+            native: &native,
+            p: &p,
+            st: &st,
+            io: &stage_io,
+            res: &res,
+            inputs: Vec::new(),
+            outputs: vec![target],
+            prims: Vec::new(),
+            mesh_stride: 0,
+        });
+        TEST_RDNA.set(None);
+        lowered.expect("lower").dxil
+    }
+
+    /// Each form is used for its own bit alone, is shorter than the spelled-out
+    /// one, and nothing changes off RDNA or with the bits clear.
+    #[test]
+    fn rdna_forms_are_used_for_their_own_bit_alone() {
+        let bodies: [(&str, Vec<u32>, u32); 5] = [
+            ("max", vec![vop2(0x10, 4, 4, HALF)], rdna::MAX_MIN),
+            ("min", vec![vop2(0x0F, 4, 4, HALF)], rdna::MAX_MIN),
+            ("med3 0 1", vop3(0x157, 4, V4, ZERO, ONE).to_vec(), rdna::MED3),
+            ("fract", vec![vop1(0x20, 4, V4)], rdna::FRACT),
+            ("mul_legacy by 0.5", vec![vop2(0x07, 4, 4, HALF)], rdna::LEGACY),
+        ];
+        for (name, body, bit) in bodies {
+            let none = translate(None, &body);
+            let off = translate(Some(0), &body);
+            let on = translate(Some(bit), &body);
+            assert_eq!(none, off, "{name}: off RDNA and with no bits");
+            assert!(on.len() < off.len(), "{name}: not shorter ({} vs {})", on.len(), off.len());
+            assert_eq!(translate(Some(rdna::ALL & !bit), &body), off, "{name}: every other bit");
+        }
+    }
+
+    /// The exact forms are the default; the legacy product, which is not
+    /// exact for a zero's sign, is not.
+    #[test]
+    fn the_default_is_the_exact_forms() {
+        assert_eq!(rdna::EXACT, rdna::MAX_MIN | rdna::MED3 | rdna::FRACT);
+        assert_eq!(rdna::EXACT & rdna::LEGACY, 0);
+    }
+
+    /// A median of three unknown values stays spelled out.
+    #[test]
+    fn a_median_of_unknowns_is_spelled_out() {
+        let body = vop3(0x157, 4, V4, V4, ONE).to_vec();
+        assert_eq!(translate(Some(rdna::MED3), &body), translate(Some(0), &body));
     }
 }

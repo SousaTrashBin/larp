@@ -3102,6 +3102,16 @@ fn create() -> windows::core::Result<Host> {
             .and_then(|a| a.GetDesc1().ok())
             .is_some_and(|d| d.VendorId == 0x1002);
         larp_shader::emit::set_host_amd(is_amd);
+        // RDNA: an AMD card running waves of both 32 and 64 lanes (GCN runs 64 only).
+        let rdna = is_amd && o1.WaveLaneCountMin == 32 && o1.WaveLaneCountMax == 64;
+        larp_shader::emit::set_host_rdna(rdna);
+        if rdna {
+            tracing::info!(
+                forms = larp_shader::emit::host_rdna_float(),
+                "host device: AMD RDNA float forms {:#x} of 0xf (LARP_RDNA_FLOAT; 0xd = the exact ones, the default)",
+                larp_shader::emit::host_rdna_float()
+            );
+        }
         if is_amd {
             tracing::info!(
                 bvh_fences = larp_shader::emit::bvh_fences_enabled(),
