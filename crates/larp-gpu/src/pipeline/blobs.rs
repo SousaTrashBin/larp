@@ -648,11 +648,11 @@ const KINDS: [&str; 3] = ["compute", "graphics", "mesh"];
 /// A blob names the compiled pipeline but, on AMD's driver at least, does not
 /// hold it: with the driver's cache emptied (a driver update, its cache
 /// cleared, a new exe name) each one is compiled again. Compute pipelines,
-/// made first, show it plainly: about 200 ms each cold (2026-12-09: 243 in
-/// 51.5 s, the longest 4.2 s; 268 in 101.8 s), under 10 ms warm (a whole
-/// warm start, 38-61 worker-seconds for 4772). The first graphics ones do
-/// not: 6 to 19 cold took 6 to 9 ms each (menu programs), though drawn ones
-/// waited 0.4 to 2.4 s in play.
+/// made first, show it once enough are taken: cold, the first 64 took
+/// 15.1 ms each on average but the first 243 about 200 ms (2026-12-09, 51.5 s,
+/// the longest 4.2 s); warm, the first 64 took 0.4 ms. The first graphics
+/// ones do not show it: 6 to 19 cold took 6 to 9 ms each (menu programs),
+/// though drawn ones waited 0.4 to 2.4 s in play.
 static DRIVER_CACHE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(DRIVER_UNKNOWN);
 /// The compute creations from a blob taken so far, and their driver time.
 static DRIVER_SAMPLES: Mutex<(usize, Duration)> = Mutex::new((0, Duration::ZERO));
@@ -660,9 +660,10 @@ const DRIVER_UNKNOWN: u8 = 0;
 const DRIVER_WARM: u8 = 1;
 const DRIVER_COLD: u8 = 2;
 /// Compute creations from a blob judged on, and the mean from which the
-/// driver's cache counts as cold: some twenty-fold apart between the two.
-const DRIVER_SAMPLES_JUDGED: usize = 64;
-const DRIVER_COLD_FROM: Duration = Duration::from_millis(50);
+/// driver's cache counts as cold: some ten times the warm mean below it, the
+/// cold one ten times above it.
+const DRIVER_SAMPLES_JUDGED: usize = 256;
+const DRIVER_COLD_FROM: Duration = Duration::from_millis(20);
 
 /// Whether the host driver's own cache may be cold: until
 /// [`DRIVER_SAMPLES_JUDGED`] compute pipelines were created from their

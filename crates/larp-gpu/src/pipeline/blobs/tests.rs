@@ -521,10 +521,11 @@ fn in_play_splits_creations_from_their_blob_and_compiled() {
 }
 
 #[test]
-fn the_driver_cache_is_cold_from_50_ms_a_compute_pipeline() {
-    // Warm: under 10 ms a compute pipeline from its blob; cold: about 200 ms.
-    assert!(!driver_cold_for(Duration::from_millis(10)));
-    assert!(!driver_cold_for(Duration::from_millis(49)));
-    assert!(driver_cold_for(Duration::from_millis(50)));
+fn the_driver_cache_is_cold_from_20_ms_a_compute_pipeline() {
+    // Warm: 0.4 ms a compute pipeline from its blob (the first 64);
+    // cold: about 200 ms (the first 243), 15 ms for the first 64 alone.
+    assert!(!driver_cold_for(Duration::from_micros(400)));
+    assert!(!driver_cold_for(Duration::from_millis(19)));
+    assert!(driver_cold_for(Duration::from_millis(20)));
     assert!(driver_cold_for(Duration::from_millis(200)));
 }
