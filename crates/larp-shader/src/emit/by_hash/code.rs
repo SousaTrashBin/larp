@@ -1,7 +1,7 @@
 // The entries of `by_hash::CODE`: data only, read by the code there (which says what
 // an entry means); not part of the translator's identity (`crate::sources`): each
 // program's cache key takes what applies to it (`crate::emit::rules_for`).
-{
+
 // PS_PedTexturedCutOutTint_Zero's entry into its ordered section with no earlier wave to
 // wait for: the stretch of the entries of its ten builds below, from the first read of
 // s18 (+0x00) to the last read of the exiting wave's id (+0x88). The words are those of
@@ -43,7 +43,8 @@ const POPS_NOTHING_TO_WAIT_FOR: &[u32] = &[
     0xBF8E_FFFF, // +0x84 s_sleep 0xffff
     0x8100_0481, // +0x88 s_add_i32 s0, 1, s4 (src_pops_exiting_wave_id for the 1)
 ];
-&[
+
+pub const CODE: &[Code] = &[
     // CS_DefragHeap_ComputeRelocations entries (02384a60fda6f2d0, 22338086ea4c5364)
     Code {
         len: 2880,
@@ -548,7 +549,30 @@ const POPS_NOTHING_TO_WAIT_FOR: &[u32] = &[
             0x041D_0506,
         ],
     },
-    // Insert the 14 s_wqm_b64 -> s_mov_b64 `Code { len, fnv, from, to, every_host, words }` entries here
-    // once the source file containing those exact fields is attached.
-]
-}
+    // --- BEGIN RDNA3 WATERFALL DESYNC FIX ENTRIES ---
+    // Distant tree foliage (pixel 64ea0f3428db6a24, drawn with mesh adc5c689b0552cc2)
+    Code { len: 3648, fnv: 0x7d9c_5006_8ad4_8719, from: 0x45c, to: 0x460, every_host: true, words: &[0xBF80_0000] },
+    // Pixel 59b1ba494f18c894 (s_wqm_b64 -> s_mov_b64)
+    Code { len: 4480, fnv: 0x0114_740c_fc2b_567d, from: 0x3a8, to: 0x3ac, every_host: true, words: &[0xBE84_042C] },
+    // 12 len: 704 alpha-test waterfall-loop shaders (s_wqm_b64 -> s_mov_b64 s[4:5], s[18:19])
+    Code { len: 704, fnv: 0x8178_daec_e870_9510, from: 0xb8, to: 0xbc, every_host: true, words: &[0xBE84_0412] },
+    Code { len: 704, fnv: 0xc9d2_4a5a_5c85_98ef, from: 0xb8, to: 0xbc, every_host: true, words: &[0xBE84_0412] },
+    Code { len: 704, fnv: 0xc421_1369_06ab_23a6, from: 0xb8, to: 0xbc, every_host: true, words: &[0xBE84_0412] },
+    Code { len: 704, fnv: 0xcac3_dcb5_72d2_2887, from: 0xb8, to: 0xbc, every_host: true, words: &[0xBE84_0412] },
+    Code { len: 704, fnv: 0x09b9_6427_96cf_ca0d, from: 0xb8, to: 0xbc, every_host: true, words: &[0xBE84_0412] },
+    Code { len: 704, fnv: 0xf03b_a4a1_8547_360b, from: 0xb8, to: 0xbc, every_host: true, words: &[0xBE84_0412] },
+    Code { len: 704, fnv: 0x96d0_67f8_e62b_15c4, from: 0xb8, to: 0xbc, every_host: true, words: &[0xBE84_0412] },
+    Code { len: 704, fnv: 0x04c7_cfc0_2141_b8d2, from: 0xb8, to: 0xbc, every_host: true, words: &[0xBE84_0412] },
+    Code { len: 704, fnv: 0x5384_347a_cd4c_ebe7, from: 0xb8, to: 0xbc, every_host: true, words: &[0xBE84_0412] },
+    Code { len: 704, fnv: 0xfa54_eff5_6f91_4630, from: 0xb8, to: 0xbc, every_host: true, words: &[0xBE84_0412] },
+    Code { len: 704, fnv: 0xe074_044a_5642_415b, from: 0xb8, to: 0xbc, every_host: true, words: &[0xBE84_0412] },
+    Code { len: 704, fnv: 0xf2fb_c109_1b19_abc3, from: 0xb8, to: 0xbc, every_host: true, words: &[0xBE84_0412] },
+    // Pixel b8ca32a6899b87fb (s_wqm_b64 -> s_mov_b64 s[4:5], s[52:53])
+    Code { len: 4608, fnv: 0xc6c7_88c4_a9e3_a691, from: 0x3b0, to: 0x3b4, every_host: true, words: &[0xBE84_0434] },
+    // Pixel 89e9ab1395b5d1c9 (4 offsets: s_wqm_b64 -> s_mov_b64)
+    Code { len: 4096, fnv: 0xb705_4dc3_fbda_ced8, from: 0x178, to: 0x17c, every_host: true, words: &[0xBE8E_040A] },
+    Code { len: 4096, fnv: 0xb705_4dc3_fbda_ced8, from: 0x474, to: 0x478, every_host: true, words: &[0xBE8E_040A] },
+    Code { len: 4096, fnv: 0xb705_4dc3_fbda_ced8, from: 0x47c, to: 0x480, every_host: true, words: &[0xBE8E_040A] },
+    Code { len: 4096, fnv: 0xb705_4dc3_fbda_ced8, from: 0x634, to: 0x638, every_host: true, words: &[0xBE84_040A] },
+    // --- END RDNA3 WATERFALL DESYNC FIX ENTRIES ---
+];
