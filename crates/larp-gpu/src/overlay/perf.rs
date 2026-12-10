@@ -305,6 +305,100 @@ mod sampler {
         /// the dispatches of the layer's upscaler.
         rt: Seen,
         upscales: Seen,
+        /// The process's share of the PC's processor time.
+        cpu: CpuMeter,
+    }
+
+    /// The process's processor time (`GetProcessTimes`, kernel and user)
+    /// over the wall time since the last sample, across the logical cores.
+    /// From Androtim/MiniXS.
+    struct CpuMeter {
+        last: Option<(Instant, u64)>,
+        percent: Option<f32>,
+        cores: usize,
+    }
+
+    impl CpuMeter {
+        fn new() -> Self {
+            Self { last: None, percent: None, cores: std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get) }
+        }
+
+        /// About once a second (the first after 0.2 s).
+        fn sample(&mut self, now: Instant) -> Option<f32> {
+            let least = if self.percent.is_none() { Duration::from_millis(200) } else { Duration::from_millis(950) };
+            if self.last.is_some_and(|(at, _)| now.duration_since(at) < least) {
+                return self.percent;
+            }
+            let total = process_cpu_100ns()?;
+            if let Some((at, before)) = self.last
+                && let Some(pct) = cpu_percent(total.saturating_sub(before), now.duration_since(at), self.cores)
+            {
+                self.percent = Some(pct);
+            }
+            self.last = Some((now, total));
+            self.percent
+        }
+    }
+
+    /// Processor time `delta_100ns` (100 ns units) over `wall` across
+    /// `cores`, as 0..=100%.
+    fn cpu_percent(delta_100ns: u64, wall: Duration, cores: usize) -> Option<f32> {
+        let wall = wall.as_secs_f64();
+        if !wall.is_finite() || wall <= 0.0 || cores == 0 {
+            return None;
+        }
+        let pct = delta_100ns as f64 * 1e-7 / (wall * cores as f64) * 100.0;
+        pct.is_finite().then(|| (pct as f32).clamp(0.0, 100.0))
+    }
+
+    fn process_cpu_100ns() -> Option<u64> {
+        use windows_sys::Win32::Foundation::FILETIME;
+        use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
+        let zero = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+        let (mut created, mut exited, mut kernel, mut user) = (zero, zero, zero, zero);
+        // SAFETY: our own process, four out pointers of ours.
+        if unsafe { GetProcessTimes(GetCurrentProcess(), &mut created, &mut exited, &mut kernel, &mut user) } == 0 {
+            return None;
+        }
+        let ticks = |t: FILETIME| (u64::from(t.dwHighDateTime) << 32) | u64::from(t.dwLowDateTime);
+        Some(ticks(kernel).saturating_add(ticks(user)))
+    }
+
+    #[derive(Debug, Clone, Copy, Default)]
+    struct LimitInput {
+        vram_used: u64,
+        vram_target: u64,
+        vram_budget: u64,
+        shared_used: u64,
+        pipelines_making: u64,
+        gpu_busy: f32,
+    }
+
+    /// What most likely limits the frame rate, the clearest cause first: the
+    /// card's memory over its budget (or spilling 2 GB or more into shared
+    /// memory at the target), pipelines being made, then how busy the card
+    /// was (90% and up the card, under 85% the processor). From
+    /// Androtim/MiniXS.
+    fn limit(input: LimitInput) -> (&'static str, Tone) {
+        const TWO_GIB: u64 = 2 << 30;
+        let over = input.vram_budget > 0 && input.vram_used > input.vram_budget;
+        let spilling = input.vram_target > 0 && input.shared_used >= TWO_GIB && input.vram_used >= input.vram_target;
+        if over || spilling {
+            return ("VRAM!", Tone::Fixed);
+        }
+        if input.pipelines_making > 0 {
+            return ("Shaders", Tone::Fixed);
+        }
+        if !input.gpu_busy.is_finite() {
+            return ("-", Tone::Dim);
+        }
+        if input.gpu_busy >= 90.0 {
+            ("GPU", Tone::Value)
+        } else if input.gpu_busy < 85.0 {
+            ("CPU", Tone::Value)
+        } else {
+            ("GPU/CPU", Tone::Value)
+        }
     }
 
     static SAMPLER: Mutex<Option<Sampler>> = Mutex::new(None);
@@ -345,6 +439,7 @@ mod sampler {
                 columns: COLUMNS,
                 rt: Seen::new(crate::rt::activity().0),
                 upscales: Seen::new(crate::dlss::last_upscale().0),
+                cpu: CpuMeter::new(),
             });
         }
         let s = held.as_mut().expect("made above");
@@ -748,6 +843,23 @@ mod sampler {
             // The card's last second, from the frame line.
             let [busy, copied] =
                 [&BUSY, &COPIED].map(|v| f32::from_bits(v.load(Ordering::Relaxed)));
+            // What limits the frame rate, and the process's processor load.
+            {
+                let vram = crate::host::host().and_then(|h| h.video_memory_groups());
+                let [_, _, making, waiting] = crate::pipeline::host_counts();
+                let (text, tone) = limit(LimitInput {
+                    vram_used: vram.map_or(0, |g| g[0][1]),
+                    vram_target: vram.map_or(0, |g| crate::cardmem::figures().map_or(g[0][0], |f| f.target())),
+                    vram_budget: vram.map_or(0, |g| g[0][0]),
+                    shared_used: vram.map_or(0, |g| g[1][1]),
+                    pipelines_making: making.max(waiting),
+                    gpu_busy: busy,
+                });
+                rows.push(line("Limit", text, tone));
+                if let Some(cpu) = self.cpu.sample(now) {
+                    rows.push(line("CPU load", format!("{cpu:.0}%"), Tone::Value));
+                }
+            }
             if !copied.is_nan() {
                 let busy = if busy.is_nan() {
                     "-".to_owned()
@@ -867,6 +979,37 @@ mod sampler {
         }
     }
 
+
+    #[cfg(test)]
+    mod limit_tests {
+        use super::{LimitInput, Tone, cpu_percent, limit};
+        use std::time::Duration;
+
+        #[test]
+        fn the_clearest_cause_first() {
+            let gib = 1u64 << 30;
+            let base = LimitInput { vram_used: 8 * gib, vram_target: 12 * gib, vram_budget: 14 * gib, gpu_busy: 95.0, ..Default::default() };
+            assert_eq!(limit(base).0, "GPU");
+            assert_eq!(limit(LimitInput { vram_used: 15 * gib, ..base }).0, "VRAM!");
+            assert_eq!(limit(LimitInput { vram_used: 12 * gib, shared_used: 2 * gib, ..base }).0, "VRAM!");
+            assert_eq!(limit(LimitInput { shared_used: 3 * gib, ..base }).0, "GPU", "spilling under the target");
+            assert_eq!(limit(LimitInput { pipelines_making: 1, ..base }).0, "Shaders");
+            assert_eq!(limit(LimitInput { gpu_busy: 84.9, ..base }).0, "CPU");
+            assert_eq!(limit(LimitInput { gpu_busy: 85.0, ..base }).0, "GPU/CPU");
+            assert_eq!(limit(LimitInput { gpu_busy: 89.9, ..base }).0, "GPU/CPU");
+            assert_eq!(limit(LimitInput { gpu_busy: 90.0, ..base }).0, "GPU");
+            assert!(matches!(limit(LimitInput { gpu_busy: f32::NAN, ..base }), ("-", Tone::Dim)));
+        }
+
+        #[test]
+        fn processor_share_over_the_cores() {
+            // 8 core-seconds over 1 s on 16 cores: half.
+            assert_eq!(cpu_percent(80_000_000, Duration::from_secs(1), 16), Some(50.0));
+            assert_eq!(cpu_percent(u64::MAX, Duration::from_secs(1), 1), Some(100.0));
+            assert_eq!(cpu_percent(1, Duration::ZERO, 16), None);
+            assert_eq!(cpu_percent(1, Duration::from_secs(1), 0), None);
+        }
+    }
 
     #[cfg(test)]
     mod row_tests {
