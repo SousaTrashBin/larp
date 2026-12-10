@@ -2034,6 +2034,7 @@ fn progress() {
                         workers_making_s = format_args!("{:.1}", secs(&WORKER_NS[1])),
                         pipeline_queue_peak = HOLD_PEAK.load(Ordering::Relaxed),
                         blob_writer_queue_peak = super::blobs::queue_peak(),
+                        blob_writer_budget_waits = super::blobs::budget_waits(),
                         shader_cache_hits,
                         shader_cache_misses,
                         worker_priority_boosts = BOOSTS.load(Ordering::Relaxed),

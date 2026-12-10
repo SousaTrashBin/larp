@@ -44,7 +44,7 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::mpsc::{Sender, channel};
-use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -657,6 +657,8 @@ struct Counts {
     /// Entries in the writer's queue now, and the most at once.
     queue: AtomicU64,
     queue_peak: AtomicU64,
+    /// Blobs that waited for room in the writer's byte budget.
+    budget_waits: AtomicU64,
     write: Timed,
     get_blob: Timed,
     read: Timed,
@@ -681,6 +683,7 @@ static COUNTS: Counts = Counts {
     blob_failed: AtomicU64::new(0),
     queue: AtomicU64::new(0),
     queue_peak: AtomicU64::new(0),
+    budget_waits: AtomicU64::new(0),
     write: Timed::new(),
     get_blob: Timed::new(),
     read: Timed::new(),
@@ -862,9 +865,64 @@ enum Job {
     Created,
 }
 
+/// The most bytes of blobs given to the writer and not written yet: past
+/// it, a new one waits for room (at most [`QueueBudget::MOST_WAIT`]).
+const MAX_QUEUE_BYTES: usize = 64 << 20;
+
+/// The bytes given to the writer and not written yet, bounded: a cold run
+/// that makes pipelines faster than the disk takes them waits instead of
+/// holding every blob in memory. From Androtim/MiniXS.
+struct QueueBudget {
+    limit: usize,
+    used: Mutex<usize>,
+    wake: Condvar,
+}
+
+impl QueueBudget {
+    /// The longest one waits for room before going over (so a writer that
+    /// stopped can slow pipelines, never stop them).
+    const MOST_WAIT: Duration = Duration::from_secs(2);
+
+    const fn new(limit: usize) -> Self {
+        Self { limit, used: Mutex::new(0), wake: Condvar::new() }
+    }
+
+    /// Takes `bytes`, waiting while others hold the budget; whether it waited.
+    fn acquire(&self, bytes: usize) -> bool {
+        let deadline = Instant::now() + Self::MOST_WAIT;
+        let mut used = self.used.lock().unwrap_or_else(|e| e.into_inner());
+        let mut waited = false;
+        while *used > 0 && used.saturating_add(bytes) > self.limit {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            waited = true;
+            used = self.wake.wait_timeout(used, left).unwrap_or_else(|e| e.into_inner()).0;
+        }
+        *used = used.saturating_add(bytes);
+        waited
+    }
+
+    fn release(&self, bytes: usize) {
+        let mut used = self.used.lock().unwrap_or_else(|e| e.into_inner());
+        *used = used.saturating_sub(bytes);
+        self.wake.notify_all();
+    }
+}
+
+static WRITER_BUDGET: QueueBudget = QueueBudget::new(MAX_QUEUE_BYTES);
+
 /// Publishes the blob for this process and, when scoped, for later runs;
 /// with no folder for them, retained in process within a cap ([`retain`]).
 fn keep(store: &Store, name: &str, blob: Arc<[u8]>, replace: bool) {
+    // Before the pending lock: the writer takes it to give the bytes back.
+    let budgeted = store.entries.is_some().then(|| blob.len());
+    if let Some(bytes) = budgeted
+        && WRITER_BUDGET.acquire(bytes)
+    {
+        COUNTS.budget_waits.fetch_add(1, Relaxed);
+    }
     let mut pending = store.pending.lock().unwrap_or_else(|e| e.into_inner());
     let Some(dir) = &store.entries else {
         let mut retained = store.retained.lock().unwrap_or_else(|e| e.into_inner());
@@ -887,6 +945,8 @@ fn keep(store: &Store, name: &str, blob: Arc<[u8]>, replace: bool) {
     ) {
         pending.remove(name);
         COUNTS.queue.fetch_sub(1, Relaxed);
+        drop(pending);
+        WRITER_BUDGET.release(budgeted.unwrap_or(0));
     }
 }
 
@@ -901,13 +961,21 @@ pub(crate) fn queue_peak() -> u64 {
     COUNTS.queue_peak.load(Relaxed)
 }
 
+/// Blobs that waited for room in the writer's byte budget, since the start.
+pub(crate) fn budget_waits() -> u64 {
+    COUNTS.budget_waits.load(Relaxed)
+}
+
 /// Removes a completed job's blob if a later job has not replaced it.
 fn forget(pending: &Pending, name: &str, blob: &Arc<[u8]>) {
-    let mut pending = pending.lock().unwrap_or_else(|e| e.into_inner());
-    if pending.get(name).is_some_and(|entry| Arc::ptr_eq(entry, blob)) {
-        pending.remove(name);
+    {
+        let mut pending = pending.lock().unwrap_or_else(|e| e.into_inner());
+        if pending.get(name).is_some_and(|entry| Arc::ptr_eq(entry, blob)) {
+            pending.remove(name);
+        }
     }
     COUNTS.queue.fetch_sub(1, Relaxed);
+    WRITER_BUDGET.release(blob.len());
 }
 
 /// Sends `job` to a writer shard, started on first use; whether it went.
@@ -1054,6 +1122,35 @@ fn drained(queued: impl Fn() -> u64, drain: Duration) -> u64 {
             return left;
         }
         std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[cfg(test)]
+mod budget_tests {
+    use super::QueueBudget;
+
+    #[test]
+    fn the_writer_budget_waits_for_room_then_goes_over() {
+        let budget = QueueBudget::new(100);
+        assert!(!budget.acquire(80));
+        // One larger than the whole budget goes when nothing is held.
+        assert!(!QueueBudget::new(10).acquire(50));
+        // Room made by another thread wakes the waiter.
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+                budget.release(80);
+            });
+            let started = std::time::Instant::now();
+            assert!(budget.acquire(40));
+            assert!(started.elapsed() < QueueBudget::MOST_WAIT);
+        });
+        // With no room ever made, it goes over after the longest wait.
+        let stuck = QueueBudget::new(10);
+        stuck.acquire(10);
+        let started = std::time::Instant::now();
+        assert!(stuck.acquire(5));
+        assert!(started.elapsed() >= QueueBudget::MOST_WAIT);
     }
 }
 
