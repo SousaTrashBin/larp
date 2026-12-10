@@ -5,6 +5,11 @@
 //! with diagnostics only: for the frames `LARP_CAPTURE_FRAMES` lists with
 //! `LARP_DUMP_TARGETS` on, and for a frame asked for on demand
 //! ([`key`], F7; or a file named `now` in the folder).
+//!
+//! F12, in any build, saves the presented picture at full size as
+//! `larp-<date>-<time>.png` in `LARP_SCREENSHOT_DIR` (else
+//! `%LOCALAPPDATA%\\larp\\screenshots`), encoded on a thread of its own. From
+//! Androtim/MiniXS.
 
 use std::path::PathBuf;
 
@@ -341,6 +346,310 @@ fn crc32(bytes: &[u8]) -> u32 {
     !crc
 }
 
+/// A full-size screenshot asked for (F12) and not yet taken.
+static SCREENSHOT_REQUESTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// When the last one was asked for, milliseconds since `SCREENSHOT_EPOCH`.
+static SCREENSHOT_LAST_REQUEST_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
+static SCREENSHOT_EPOCH: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+const SCREENSHOT_COOLDOWN_MS: u64 = 250;
+/// Screenshots being encoded at once; more are dropped.
+const MAX_SCREENSHOT_WORKERS: usize = 2;
+static SCREENSHOT_WORKERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static SCREENSHOT_FILE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+struct ScreenshotWorker;
+
+impl Drop for ScreenshotWorker {
+    fn drop(&mut self) {
+        SCREENSHOT_WORKERS.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+    }
+}
+
+fn screenshot_worker() -> Option<ScreenshotWorker> {
+    use std::sync::atomic::Ordering;
+    SCREENSHOT_WORKERS
+        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| (n < MAX_SCREENSHOT_WORKERS).then_some(n + 1))
+        .ok()
+        .map(|_| ScreenshotWorker)
+}
+
+/// Asks for a screenshot at `now_ms`, unless one is pending or the last was
+/// asked for within `cooldown_ms`.
+fn request_screenshot_at(
+    requested: &std::sync::atomic::AtomicBool,
+    last_ms: &std::sync::atomic::AtomicU64,
+    now_ms: u64,
+    cooldown_ms: u64,
+) -> bool {
+    use std::sync::atomic::Ordering;
+    if requested.load(Ordering::Acquire) {
+        return false;
+    }
+    loop {
+        let prev = last_ms.load(Ordering::Acquire);
+        if prev != u64::MAX && now_ms.saturating_sub(prev) < cooldown_ms {
+            return false;
+        }
+        if last_ms.compare_exchange_weak(prev, now_ms, Ordering::AcqRel, Ordering::Acquire).is_ok() {
+            return !requested.swap(true, Ordering::AcqRel);
+        }
+    }
+}
+
+/// Asks for a full-size screenshot of the next presented frame.
+pub fn request_screenshot() -> bool {
+    let epoch = SCREENSHOT_EPOCH.get_or_init(std::time::Instant::now);
+    request_screenshot_at(&SCREENSHOT_REQUESTED, &SCREENSHOT_LAST_REQUEST_MS, epoch.elapsed().as_millis() as u64, SCREENSHOT_COOLDOWN_MS)
+}
+
+/// Whether a screenshot is asked for (left asked for).
+pub(crate) fn screenshot_requested() -> bool {
+    SCREENSHOT_REQUESTED.load(std::sync::atomic::Ordering::Acquire)
+}
+
+/// Takes the screenshot request, if there is one.
+pub(crate) fn take_screenshot_request() -> bool {
+    SCREENSHOT_REQUESTED.swap(false, std::sync::atomic::Ordering::AcqRel)
+}
+
+fn non_empty_path(value: Option<std::ffi::OsString>) -> Option<PathBuf> {
+    value.filter(|v| !v.to_string_lossy().trim().is_empty()).map(PathBuf::from)
+}
+
+fn resolve_screenshot_dir(env_dir: Option<std::ffi::OsString>, local_appdata: Option<std::ffi::OsString>) -> Option<PathBuf> {
+    non_empty_path(env_dir).or_else(|| non_empty_path(local_appdata).map(|base| base.join("larp").join("screenshots")))
+}
+
+fn screenshot_dir() -> Option<PathBuf> {
+    resolve_screenshot_dir(std::env::var_os("LARP_SCREENSHOT_DIR"), std::env::var_os("LOCALAPPDATA"))
+}
+
+fn screenshot_bpp(format: DXGI_FORMAT) -> Option<usize> {
+    match format {
+        DXGI_FORMAT_R8G8B8A8_UNORM
+        | DXGI_FORMAT_R8G8B8A8_UNORM_SRGB
+        | DXGI_FORMAT_B8G8R8A8_UNORM
+        | DXGI_FORMAT_B8G8R8A8_UNORM_SRGB
+        | DXGI_FORMAT_R10G10B10A2_UNORM => Some(4),
+        DXGI_FORMAT_R16G16B16A16_FLOAT => Some(8),
+        _ => None,
+    }
+}
+
+fn linear_to_srgb_u8(v: f32) -> u8 {
+    let c = if v.is_nan() { 0.0 } else { v.clamp(0.0, 1.0) };
+    let s = if c <= 0.003_130_8 { c * 12.92 } else { 1.055 * c.powf(1.0 / 2.4) - 0.055 };
+    (s * 255.0).round().clamp(0.0, 255.0) as u8
+}
+
+/// Packed rows (`pitch` bytes apart) of `format` as an 8-bit RGB PNG.
+fn encode_screenshot_png(width: u32, height: u32, pitch: usize, format: DXGI_FORMAT, rows: &[u8]) -> Option<Vec<u8>> {
+    let bpp = screenshot_bpp(format)?;
+    let row_bytes = (width as usize).checked_mul(bpp)?;
+    if width == 0 || height == 0 || pitch < row_bytes {
+        return None;
+    }
+    let needed = (height as usize - 1).checked_mul(pitch)?.checked_add(row_bytes)?;
+    if rows.len() < needed {
+        return None;
+    }
+    let mut raw = Vec::with_capacity((width as usize * 3 + 1) * height as usize);
+    for y in 0..height as usize {
+        raw.push(0);
+        let row = &rows[y * pitch..y * pitch + row_bytes];
+        match format {
+            DXGI_FORMAT_R8G8B8A8_UNORM | DXGI_FORMAT_R8G8B8A8_UNORM_SRGB => {
+                for p in row.chunks_exact(4) {
+                    raw.extend_from_slice(&p[..3]);
+                }
+            }
+            DXGI_FORMAT_B8G8R8A8_UNORM | DXGI_FORMAT_B8G8R8A8_UNORM_SRGB => {
+                for p in row.chunks_exact(4) {
+                    raw.extend_from_slice(&[p[2], p[1], p[0]]);
+                }
+            }
+            DXGI_FORMAT_R10G10B10A2_UNORM => {
+                for p in row.chunks_exact(4) {
+                    let v = u32::from_le_bytes([p[0], p[1], p[2], p[3]]);
+                    let c = |shift: u32| ((((v >> shift) & 0x3ff) * 255 + 511) / 1023) as u8;
+                    raw.extend_from_slice(&[c(0), c(10), c(20)]);
+                }
+            }
+            DXGI_FORMAT_R16G16B16A16_FLOAT => {
+                for p in row.chunks_exact(8) {
+                    let c = |i: usize| linear_to_srgb_u8(half(u16::from_le_bytes([p[i], p[i + 1]])));
+                    raw.extend_from_slice(&[c(0), c(2), c(4)]);
+                }
+            }
+            _ => return None,
+        }
+    }
+    let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+    let mut header = Vec::with_capacity(13);
+    header.extend(width.to_be_bytes());
+    header.extend(height.to_be_bytes());
+    header.extend([8, 2, 0, 0, 0]); // 8-bit RGB
+    chunk(&mut png, b"IHDR", &header);
+    let mut compressed = vec![0u8; zlib_rs::compress_bound(raw.len())];
+    let (idat, rc) = zlib_rs::compress_slice(&mut compressed, &raw, zlib_rs::DeflateConfig::new(3));
+    if rc != zlib_rs::ReturnCode::Ok {
+        return None;
+    }
+    chunk(&mut png, b"IDAT", idat);
+    chunk(&mut png, b"IEND", &[]);
+    Some(png)
+}
+
+fn screenshot_stamp() -> String {
+    use windows_sys::Win32::Foundation::SYSTEMTIME;
+    use windows_sys::Win32::System::SystemInformation::GetLocalTime;
+    let mut st = SYSTEMTIME::default();
+    // SAFETY: a SYSTEMTIME of ours.
+    unsafe { GetLocalTime(&mut st) };
+    format!("{:04}{:02}{:02}-{:02}{:02}{:02}", st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond)
+}
+
+/// Writes `png` as `larp-<stamp>[-n].png` in `dir`, through a `.part` file
+/// renamed once whole.
+fn write_screenshot(dir: &std::path::Path, stamp: &str, png: &[u8]) -> std::io::Result<PathBuf> {
+    use std::io::Write;
+    let _lock = SCREENSHOT_FILE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    std::fs::create_dir_all(dir)?;
+    for n in 0..10_000u32 {
+        let stem = if n == 0 { format!("larp-{stamp}") } else { format!("larp-{stamp}-{n}") };
+        let path = dir.join(format!("{stem}.png"));
+        let part = dir.join(format!("{stem}.png.part"));
+        if path.exists() || part.exists() {
+            continue;
+        }
+        let mut file = match std::fs::OpenOptions::new().write(true).create_new(true).open(&part) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        };
+        let written = file.write_all(png).and_then(|()| file.flush());
+        drop(file);
+        if let Err(e) = written.and_then(|()| std::fs::rename(&part, &path)) {
+            let _ = std::fs::remove_file(&part);
+            return Err(e);
+        }
+        return Ok(path);
+    }
+    Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "too many screenshots in one second"))
+}
+
+/// Copies the rows out of a finished screenshot read-back and encodes and
+/// writes them on a thread of their own.
+pub(crate) fn save_screenshot_read_back(buffer: &ID3D12Resource, footprint: &D3D12_PLACED_SUBRESOURCE_FOOTPRINT) {
+    let f = footprint.Footprint;
+    let Some(bpp) = screenshot_bpp(f.Format) else {
+        tracing::warn!(format = f.Format.0, "screenshot: not saved; the swap chain's format is not taken");
+        return;
+    };
+    let row_bytes = f.Width as usize * bpp;
+    let pitch = f.RowPitch as usize;
+    if f.Width == 0 || f.Height == 0 || pitch < row_bytes {
+        return;
+    }
+    let Some(dir) = screenshot_dir() else {
+        tracing::warn!("screenshot: not saved; neither LARP_SCREENSHOT_DIR nor LOCALAPPDATA is set");
+        return;
+    };
+    let Some(worker) = screenshot_worker() else {
+        tracing::warn!("screenshot: not saved; two are being written already");
+        return;
+    };
+    let base = footprint.Offset as usize;
+    let end = base + (f.Height as usize - 1) * pitch + row_bytes;
+    let range = D3D12_RANGE { Begin: base, End: end };
+    let mut data = std::ptr::null_mut();
+    // SAFETY: the copy finished (a frame read back is waited for); the
+    // mapping spans the footprint's rows.
+    let packed = unsafe {
+        if buffer.Map(0, Some(&range), Some(&mut data)).is_err() || data.is_null() {
+            tracing::warn!("screenshot: not saved; the read-back did not map");
+            return;
+        }
+        let src = std::slice::from_raw_parts(data.cast::<u8>(), end);
+        let mut packed = Vec::with_capacity(row_bytes * f.Height as usize);
+        for y in 0..f.Height as usize {
+            let start = base + y * pitch;
+            packed.extend_from_slice(&src[start..start + row_bytes]);
+        }
+        buffer.Unmap(0, Some(&D3D12_RANGE { Begin: 0, End: 0 }));
+        packed
+    };
+    let (width, height, format) = (f.Width, f.Height, f.Format);
+    let stamp = screenshot_stamp();
+    let write = move || {
+        let _worker = worker;
+        let Some(png) = encode_screenshot_png(width, height, row_bytes, format, &packed) else {
+            tracing::warn!(format = format.0, width, height, "screenshot: not saved; PNG encoding failed");
+            return;
+        };
+        match write_screenshot(&dir, &stamp, &png) {
+            Ok(path) => tracing::info!(path = %path.display(), width, height, "screenshot: saved"),
+            Err(e) => tracing::warn!(error = %e, dir = %dir.display(), "screenshot: not saved"),
+        }
+    };
+    if let Err(e) = std::thread::Builder::new().name("screenshot".into()).spawn(write) {
+        tracing::warn!(error = %e, "screenshot: not saved; no thread for it");
+    }
+}
+
+#[cfg(test)]
+mod screenshot_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, AtomicU64};
+
+    #[test]
+    fn requests_coalesce_and_cool_down() {
+        let (requested, last) = (AtomicBool::new(false), AtomicU64::new(u64::MAX));
+        assert!(request_screenshot_at(&requested, &last, 1000, 250));
+        assert!(!request_screenshot_at(&requested, &last, 2000, 250), "one pending");
+        requested.store(false, std::sync::atomic::Ordering::Release);
+        assert!(!request_screenshot_at(&requested, &last, 1100, 250), "cooling down");
+        assert!(request_screenshot_at(&requested, &last, 1250, 250));
+    }
+
+    #[test]
+    fn the_folder_is_the_switch_else_local_app_data() {
+        assert_eq!(resolve_screenshot_dir(Some("D:\\shots".into()), Some("C:\\L".into())), Some(PathBuf::from("D:\\shots")));
+        assert_eq!(
+            resolve_screenshot_dir(Some(" ".into()), Some("C:\\L".into())),
+            Some(PathBuf::from("C:\\L").join("larp").join("screenshots"))
+        );
+        assert_eq!(resolve_screenshot_dir(None, None), None);
+    }
+
+    #[test]
+    fn formats_encode_to_rgb() {
+        // One BGRA pixel; a pitch with padding.
+        let bgra = [10u8, 20, 30, 255, 0, 0, 0, 0];
+        let png = encode_screenshot_png(1, 1, 8, DXGI_FORMAT_B8G8R8A8_UNORM, &bgra).unwrap();
+        assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n");
+        assert!(encode_screenshot_png(2, 1, 4, DXGI_FORMAT_R8G8B8A8_UNORM, &bgra).is_none(), "pitch below a row");
+        assert!(encode_screenshot_png(1, 1, 4, DXGI_FORMAT_R32G32B32A32_FLOAT, &bgra).is_none());
+        assert_eq!(linear_to_srgb_u8(1.0), 255);
+        assert_eq!(linear_to_srgb_u8(f32::NAN), 0);
+        assert_eq!(linear_to_srgb_u8(0.5), 188);
+        // 1.0 in half is 0x3C00.
+        assert_eq!(half(0x3C00), 1.0);
+    }
+
+    #[test]
+    fn written_through_a_part_file_never_overwriting() {
+        let dir = std::env::temp_dir().join(format!("larp-shot-test-{}", std::process::id()));
+        let a = write_screenshot(&dir, "20261210-000000", b"one").unwrap();
+        let b = write_screenshot(&dir, "20261210-000000", b"two").unwrap();
+        assert_ne!(a, b);
+        assert!(b.file_name().unwrap().to_string_lossy().ends_with("-1.png"));
+        assert_eq!(std::fs::read(&a).unwrap(), b"one");
+        assert!(!dir.join("larp-20261210-000000.png.part").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
 /// Records a copy of `texture` (in the copy-source state) into a
 /// readback buffer.
 pub(crate) fn read_back(
@@ -358,6 +667,25 @@ fn read_back_of(
     list: &ID3D12GraphicsCommandList,
     texture: &ID3D12Resource,
     sub: u32,
+) -> Option<(ID3D12Resource, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)> {
+    read_back_in(device, list, texture, sub, crate::hostmem::Pool::Diagnostics)
+}
+
+/// As [`read_back`], for an F12 screenshot (counted with the read-backs).
+pub(crate) fn read_back_screenshot(
+    device: &ID3D12Device,
+    list: &ID3D12GraphicsCommandList,
+    texture: &ID3D12Resource,
+) -> Option<(ID3D12Resource, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)> {
+    read_back_in(device, list, texture, 0, crate::hostmem::Pool::ReadBack)
+}
+
+fn read_back_in(
+    device: &ID3D12Device,
+    list: &ID3D12GraphicsCommandList,
+    texture: &ID3D12Resource,
+    sub: u32,
+    pool: crate::hostmem::Pool,
 ) -> Option<(ID3D12Resource, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)> {
     let mut footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
     let mut total = 0;
@@ -406,7 +734,7 @@ fn read_back_of(
             )
             .ok()?;
         let buffer = buffer?;
-        crate::hostmem::committed(crate::hostmem::Pool::Diagnostics, &heap, &buffer);
+        crate::hostmem::committed(pool, &heap, &buffer);
         let to = D3D12_TEXTURE_COPY_LOCATION {
             pResource: std::mem::transmute_copy(&buffer),
             Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
@@ -1287,7 +1615,6 @@ fn stencil_values(
     }
 }
 
-#[cfg(feature = "diagnostics")]
 fn half(h: u16) -> f32 {
     let (sign, exp, man) = ((h >> 15) as u32, ((h >> 10) & 0x1f) as i32, (h & 0x3ff) as f32);
     let v = match exp {

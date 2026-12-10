@@ -16563,7 +16563,8 @@ impl Host {
         }
         // Frame generation shows the frame itself, behind the frames it
         // generates before it, unless the frame is read back at once.
-        let read_now = crate::capture::wanted(frame) || crate::capture::listed(frame);
+        // An F12 screenshot stays asked for until a frame is read back here.
+        let read_now = crate::capture::wanted(frame) || crate::capture::listed(frame) || crate::capture::screenshot_requested();
         let laid: Vec<crate::dlssfg::Over> = over.iter().map(|plane| (plane.0, plane.1)).collect();
         // Streamline's frame generation (`crate::slfg`): the swap chain is
         // its own and generates at our present; larp's own stays out.
@@ -16666,6 +16667,13 @@ impl Host {
                     }
                 })
                 .flatten();
+            // An F12 screenshot: the whole picture, before the layer's panel.
+            let screenshot = (slot.is_none() && crate::capture::take_screenshot_request())
+                .then(|| {
+                    to(&mut state, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                    crate::capture::read_back_screenshot(&self.device, list, &back)
+                })
+                .flatten();
             // The layer's panel over the frame, if one shows.
             let overlay = if crate::overlay::shown() {
                 crate::overlay::record(self, list, &back, &mut state, format, width, height)
@@ -16712,6 +16720,9 @@ impl Host {
             }
             if let Some((buffer, footprint)) = capture {
                 crate::capture::save_read_back(frame, &buffer, &footprint);
+            }
+            if let Some((buffer, footprint)) = screenshot {
+                crate::capture::save_screenshot_read_back(&buffer, &footprint);
             }
             {
                 let _zone = larp_tracy::zone!("swap chain Present");
@@ -18149,6 +18160,10 @@ fn recover_monitor(hwnd: HWND) {
 }
 
 pub fn alt_enter(hwnd: *mut std::ffi::c_void, message: u32, wparam: usize, lparam: isize) -> bool {
+    // F12 (not a repeat) asks for a full-size screenshot; the key goes on.
+    if message == WM_KEYDOWN && wparam == 0x7B && (lparam & (1 << 30)) == 0 {
+        crate::capture::request_screenshot();
+    }
     // Display keep-awake is owned by the window thread and scoped to the
     // presentation HWND (closes gamingwithhomie/larp#898 without process-wide polling).
     crate::display_awake::on_window_message(
