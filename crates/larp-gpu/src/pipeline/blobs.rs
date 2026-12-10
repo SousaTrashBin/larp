@@ -643,63 +643,65 @@ impl Timed {
 /// The kinds of pipeline [`pipeline`] is given.
 const KINDS: [&str; 3] = ["compute", "graphics", "mesh"];
 
-/// The host driver's own pipeline cache, as this run's first graphics
+/// The host driver's own pipeline cache, as this run's first compute
 /// pipelines created from their blobs show it ([`driver_cache_maybe_cold`]).
 /// A blob names the compiled pipeline but, on AMD's driver at least, does not
 /// hold it: with the driver's cache emptied (a driver update, its cache
-/// cleared, a new exe name) each one is compiled again, about a second
-/// against 10 ms warm (2026-12-09: 6133 worker-seconds for 4772 pipelines
-/// cold, 38-61 warm).
+/// cleared, a new exe name) each one is compiled again. Compute pipelines,
+/// made first, show it plainly: about 200 ms each cold (2026-12-09: 243 in
+/// 51.5 s, the longest 4.2 s; 268 in 101.8 s), under 10 ms warm (a whole
+/// warm start, 38-61 worker-seconds for 4772). The first graphics ones do
+/// not: 6 to 19 cold took 6 to 9 ms each (menu programs), though drawn ones
+/// waited 0.4 to 2.4 s in play.
 static DRIVER_CACHE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(DRIVER_UNKNOWN);
-static DRIVER_SAMPLES: Mutex<Vec<Duration>> = Mutex::new(Vec::new());
+/// The compute creations from a blob taken so far, and their driver time.
+static DRIVER_SAMPLES: Mutex<(usize, Duration)> = Mutex::new((0, Duration::ZERO));
 const DRIVER_UNKNOWN: u8 = 0;
 const DRIVER_WARM: u8 = 1;
 const DRIVER_COLD: u8 = 2;
-/// Graphics creations from a blob judged on, and the median from which the
-/// driver's cache counts as cold: a hundred-fold apart between the two.
-const DRIVER_SAMPLES_JUDGED: usize = 32;
-const DRIVER_COLD_FROM: Duration = Duration::from_millis(150);
+/// Compute creations from a blob judged on, and the mean from which the
+/// driver's cache counts as cold: some twenty-fold apart between the two.
+const DRIVER_SAMPLES_JUDGED: usize = 64;
+const DRIVER_COLD_FROM: Duration = Duration::from_millis(50);
 
 /// Whether the host driver's own cache may be cold: until
-/// [`DRIVER_SAMPLES_JUDGED`] graphics pipelines were created from their
-/// blobs, and after if their median took [`DRIVER_COLD_FROM`] or more.
+/// [`DRIVER_SAMPLES_JUDGED`] compute pipelines were created from their
+/// blobs, and after if they took [`DRIVER_COLD_FROM`] or more on average.
 pub(crate) fn driver_cache_maybe_cold() -> bool {
     DRIVER_CACHE.load(Relaxed) != DRIVER_WARM
 }
 
-/// Whether a median creation from a blob says the driver's cache is cold.
-fn driver_cold_for(median: Duration) -> bool {
-    median >= DRIVER_COLD_FROM
+/// Whether a mean creation from a blob says the driver's cache is cold.
+fn driver_cold_for(mean: Duration) -> bool {
+    mean >= DRIVER_COLD_FROM
 }
 
-/// Takes one graphics creation from a blob towards judging the driver's
+/// Takes one compute creation from a blob towards judging the driver's
 /// cache, until it is judged.
 fn note_driver_load(kind: &str, driver: Duration) {
-    if kind != "graphics" || DRIVER_CACHE.load(Relaxed) != DRIVER_UNKNOWN {
+    if kind != "compute" || DRIVER_CACHE.load(Relaxed) != DRIVER_UNKNOWN {
         return;
     }
     let mut samples = DRIVER_SAMPLES.lock().unwrap_or_else(|e| e.into_inner());
     if DRIVER_CACHE.load(Relaxed) != DRIVER_UNKNOWN {
         return;
     }
-    samples.push(driver);
-    if samples.len() < DRIVER_SAMPLES_JUDGED {
+    samples.0 += 1;
+    samples.1 += driver;
+    if samples.0 < DRIVER_SAMPLES_JUDGED {
         return;
     }
-    samples.sort_unstable();
-    let median = samples[samples.len() / 2];
-    let cold = driver_cold_for(median);
+    let mean = samples.1 / samples.0 as u32;
+    let cold = driver_cold_for(mean);
     DRIVER_CACHE.store(if cold { DRIVER_COLD } else { DRIVER_WARM }, Relaxed);
     tracing::info!(
-        median_ms = format_args!("{:.1}", median.as_secs_f64() * 1e3),
-        samples = samples.len(),
+        mean_ms = format_args!("{:.1}", mean.as_secs_f64() * 1e3),
+        samples = samples.0,
         cold,
-        "pipeline blobs: the driver's own pipeline cache is {} (judged on the first graphics pipelines created \
+        "pipeline blobs: the driver's own pipeline cache is {} (judged on the first compute pipelines created \
          from their blobs)",
         if cold { "cold: pipelines drawn in earlier runs are made at the start too (LARP_PRELOAD_COLD)" } else { "warm" }
     );
-    samples.clear();
-    samples.shrink_to_fit();
 }
 
 struct Counts {
