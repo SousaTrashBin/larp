@@ -89,6 +89,19 @@ impl Fields {
 /// bias at +0x30 of the description). Left out, every texture is sampled
 /// as the render size would sample it, not the output's, and the upscaler
 /// has a level or two less to work with.
+/// Says each new pair of the title's two biases with what the host takes for
+/// them (the first 16): the upscaler's is the second (`level_bias`).
+fn note_bias(first: f32, second: f32, bias: f32) {
+    use std::sync::Mutex;
+    static SEEN: Mutex<Vec<(u32, u32)>> = Mutex::new(Vec::new());
+    let key = (first.to_bits(), second.to_bits());
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    if seen.len() < 16 && !seen.contains(&key) {
+        seen.push(key);
+        tracing::info!(first, second, host = bias, "samplers: the title's level bias (its upscaler's is the second)");
+    }
+}
+
 fn level_bias(first: f32, second: f32) -> f32 {
     /// `LOD_BIAS_SEC`'s range: six bits, four of them fraction.
     const SECOND: (f32, f32) = (-2.0, 31.0 / 16.0);
@@ -111,7 +124,11 @@ pub(crate) fn console(words: &[u32; 27]) -> D3D12_SAMPLER_DESC {
         address: [words[6], words[7], words[8]],
         min_lod: f(9),
         max_lod: f(10),
-        bias: level_bias(f(11), f(12)),
+        bias: {
+            let bias = level_bias(f(11), f(12));
+            note_bias(f(11), f(12), bias);
+            bias
+        },
         anisotropy: words[13],
         compare: words[16],
         border: [f(17), f(18), f(19), f(20)],
