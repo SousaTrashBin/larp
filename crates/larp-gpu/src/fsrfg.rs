@@ -331,6 +331,39 @@ fn transfer_and_luminance(picture: DXGI_FORMAT, hdr_active: bool, display: Optio
 const CREATE_SWAP_CHAIN: u64 = 0x0003_0006;
 const WAIT_FOR_PRESENTS: u64 = 0x0003_0007;
 const SWAP_CHAIN_VERSION: u64 = 0x0003_000B;
+/// `ffxConfigureDescFrameGenerationSwapChainRegisterUiResourceDX12`.
+const REGISTER_UI: u64 = 0x0003_0002;
+/// `FFX_FRAMEGENERATION_UI_COMPOSITION_FLAG_USE_PREMUL_ALPHA`.
+const UI_PREMULTIPLIED: u32 = 1 << 0;
+/// `FFX_FRAMEGENERATION_UI_COMPOSITION_FLAG_ENABLE_INTERNAL_UI_DOUBLE_BUFFERING`:
+/// the swap chain copies the texture at the present, so ours is written again
+/// for the next frame without waiting for its generated frames.
+const UI_DOUBLE_BUFFERED: u32 = 1 << 1;
+
+/// `ffxConfigureDescFrameGenerationSwapChainRegisterUiResourceDX12`.
+#[repr(C)]
+struct RegisterUi {
+    header: Header,
+    resource: Resource,
+    flags: u32,
+}
+
+/// `LARP_FSR_FG_UI=1` (off by default): with AMD's swap chain, the title's
+/// interface planes go to it as a UI texture of their own
+/// (`frame-interpolation-swap-chain.md`, "UI Composition"), which it lays over
+/// every frame it shows, real and generated, instead of being in the picture
+/// it generates from (where its `hudless` colour only keeps the generation from
+/// warping them).
+pub(crate) fn ui_composition() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_FSR_FG_UI").is_ok_and(|v| v.trim() == "1");
+        if on {
+            tracing::info!("FSR frame generation: the interface goes to AMD's swap chain as a UI texture (LARP_FSR_FG_UI=1)");
+        }
+        on
+    })
+}
 
 #[repr(C)]
 struct CreateSwapChain {
@@ -415,6 +448,22 @@ impl Proxy {
     pub(crate) fn signal_after_present(&self, fence: &ID3D12Fence, value: u64) -> windows::core::Result<()> {
         // SAFETY: the proxy and its graphics queue are live, and the caller owns the fence.
         unsafe { self.queue.Signal(fence, value) }
+    }
+
+    /// Registers `ui` (premultiplied, in `state`) as the interface AMD's swap chain
+    /// lays over every frame it shows from its next present on; `None`: none
+    /// ([`ui_composition`]).
+    pub(crate) fn register_ui(&mut self, ui: Option<(&ID3D12Resource, u32)>) -> Result<(), String> {
+        let api = ffx::api(ffx::Library::Amd).ok_or("no AMD FidelityFX runtime")?;
+        let desc = RegisterUi {
+            header: Header::new(REGISTER_UI),
+            resource: ui.map_or(Resource::NONE, |(texture, state)| ffx::resource(texture, state)),
+            flags: UI_PREMULTIPLIED | UI_DOUBLE_BUFFERED,
+        };
+        // SAFETY: the proxy's swap chain context, and a description that lives
+        // through the call.
+        let result = unsafe { (api.configure)(&mut self.handle, &desc.header) };
+        if result == OK { Ok(()) } else { Err(format!("registering the UI texture returned FidelityFX {result}")) }
     }
 
     /// Keep the effect alive until AMD's presenter has stopped using its callback.

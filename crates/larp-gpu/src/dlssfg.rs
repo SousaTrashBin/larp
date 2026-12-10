@@ -865,6 +865,47 @@ static UNSUBMITTED: AtomicU64 = AtomicU64::new(0);
 static FEATURES: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 static COPIES_MADE: AtomicU64 = AtomicU64::new(0);
 
+/// `LARP_FSR_FG_UI` ([`crate::fsrfg::ui_composition`]): our texture of the
+/// interface planes for AMD's swap chain, at the window's size; and whether the
+/// last picture shown put its planes there.
+static UI_TEXTURE: Mutex<Option<ID3D12Resource>> = Mutex::new(None);
+static UI_DRAWN: AtomicBool = AtomicBool::new(false);
+/// 16-bit float: the planes' coverage kept whole (a picture's own format may
+/// have two bits of alpha).
+const UI_FORMAT: DXGI_FORMAT = DXGI_FORMAT_R16G16B16A16_FLOAT;
+/// Its state at rest, and as FidelityFX names it.
+const UI_STATE: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATES(
+    D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE.0 | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE.0,
+);
+const UI_STATE_FFX: u32 = crate::ffx::STATE_PIXEL_COMPUTE_READ;
+
+/// [`UI_TEXTURE`] at `size`, made anew when the size changes.
+fn ui_texture(size: [u32; 2]) -> Option<ID3D12Resource> {
+    let mut slot = held(&UI_TEXTURE);
+    if let Some(t) = slot.as_ref() {
+        // SAFETY: a live texture.
+        let d = unsafe { t.GetDesc() };
+        if d.Width == u64::from(size[0]) && d.Height == size[1] {
+            return Some(t.clone());
+        }
+    }
+    let desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+        Width: u64::from(size[0]),
+        Height: size[1],
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        Format: UI_FORMAT,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Flags: windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+        ..Default::default()
+    };
+    let made = texture(&desc, UI_STATE)?;
+    *slot = Some(made.clone());
+    tracing::info!(width = size[0], height = size[1], "FSR frame generation: UI texture made for AMD's swap chain");
+    Some(made)
+}
+
 fn describe(texture: &ID3D12Resource) -> (D3D12_RESOURCE_DESC, (u64, u32, i32)) {
     // SAFETY: a live resource.
     let desc = unsafe { texture.GetDesc() };
@@ -1601,7 +1642,9 @@ impl Presenting {
     /// buffer, returning the swap chain to present outside [`PRESENTING`].
     /// Caller must hold [`PRESENT_CHAIN`] so buffer index queries and `Present`
     /// remain ordered against [`pacer`] and `ResizeBuffers`.
-    fn prepare_show(&mut self, host: &Host, shown: Shown) -> Option<IDXGISwapChain3> {
+    /// With `ui` ([`crate::fsrfg::ui_composition`], AMD's swap chain): the planes
+    /// over the picture go into our UI texture ([`UI_TEXTURE`]), not the buffer.
+    fn prepare_show(&mut self, host: &Host, ui: bool, shown: Shown) -> Option<IDXGISwapChain3> {
         let pictures = self.pictures.clone()?;
         let source = match shown {
             Shown::Kept => &pictures.kept,
@@ -1618,6 +1661,9 @@ impl Presenting {
         let whole = [pictures.made_for.0, pictures.made_for.1] == size
             && !crate::planes::exposure_active()
             && crate::planes::aspect_viewport(size).is_none();
+        // `ui`: the planes over the picture into our UI texture instead.
+        let ui = if ui && !pictures.over.is_empty() { ui_texture(size) } else { None };
+        UI_DRAWN.store(ui.is_some(), Relaxed);
         // The layer's panel over the picture, if one shows: its buffer.
         let mut panel = None;
         let ran = self.run(host, CARD_SHOWN, |list, _| {
@@ -1637,14 +1683,27 @@ impl Presenting {
                     to(&mut state, D3D12_RESOURCE_STATE_COPY_DEST);
                     list.CopyResource(&back, source);
                 }
-                if !whole || !pictures.over.is_empty() {
+                if !whole || (!pictures.over.is_empty() && ui.is_none()) {
                     to(&mut state, D3D12_RESOURCE_STATE_RENDER_TARGET);
                     if !whole {
                         crate::planes::record(host, list, &back, size, format, source, DXGI_FORMAT(pictures.made_for.2), false);
                     }
-                    for (plane, viewed) in &pictures.over {
-                        crate::planes::record(host, list, &back, size, format, plane, *viewed, true);
+                    if ui.is_none() {
+                        for (plane, viewed) in &pictures.over {
+                            crate::planes::record(host, list, &back, size, format, plane, *viewed, true);
+                        }
                     }
+                }
+                if let Some(ui) = &ui {
+                    // Cleared to nothing, the planes blended in as over the
+                    // picture (one, one minus alpha): premultiplied colour and coverage.
+                    list.ResourceBarrier(&[transition(ui, UI_STATE, D3D12_RESOURCE_STATE_RENDER_TARGET)]);
+                    let rtv = host.rtv(0, Some(ui), None);
+                    list.ClearRenderTargetView(rtv, &[0.0, 0.0, 0.0, 0.0], None);
+                    for (plane, viewed) in &pictures.over {
+                        crate::planes::record(host, list, ui, size, UI_FORMAT, plane, *viewed, true);
+                    }
+                    list.ResourceBarrier(&[transition(ui, D3D12_RESOURCE_STATE_RENDER_TARGET, UI_STATE)]);
                 }
                 if crate::overlay::shown() {
                     panel = crate::overlay::record(host, list, &back, &mut state, format, size[0], size[1]);
@@ -2234,7 +2293,7 @@ fn switch<'a>(
             let kept = p.take_catch_up();
             if kept {
                 let _chain = held(&PRESENT_CHAIN);
-                if let Some(sc) = p.prepare_show(host, Shown::Kept) {
+                if let Some(sc) = p.prepare_show(host, false, Shown::Kept) {
                     present_swap_chain(&sc, false);
                 }
             }
@@ -2313,6 +2372,17 @@ pub(crate) fn present(
         target.1 = 0;
     }
     let amd_presenter = proxy.is_some() && target.0 == Generator::Fsr;
+    // A UI texture registered for the last frame is not laid over one presented
+    // otherwise (with its interface in the picture): registered again below
+    // only where this frame's planes went into it.
+    if amd_presenter && crate::fsrfg::ui_composition() && let Some(proxy) = proxy.as_deref_mut() {
+        if let Err(why) = proxy.register_ui(None) {
+            static SAID: AtomicBool = AtomicBool::new(false);
+            if !SAID.swap(true, Relaxed) {
+                tracing::warn!(%why, "FSR frame generation: the UI texture not cleared (said once)");
+            }
+        }
+    }
     if target.1 == 0 && generated_each() == 0 {
         // Off, and nothing of ours is left.
         return false;
@@ -2339,7 +2409,7 @@ pub(crate) fn present(
         drop(presenting);
         let _chain = held(&PRESENT_CHAIN);
         let mut p_lock = held(&PRESENTING);
-        let sc = p_lock.as_mut().and_then(|p| p.prepare_show(host, Shown::Kept));
+        let sc = p_lock.as_mut().and_then(|p| p.prepare_show(host, false, Shown::Kept));
         drop(p_lock);
         if let Some(sc) = sc {
             present_swap_chain(&sc, false);
@@ -2772,7 +2842,7 @@ pub(crate) fn present(
         drop(presenting);
         let _chain = held(&PRESENT_CHAIN);
         let mut p_lock = held(&PRESENTING);
-        let sc = p_lock.as_mut().and_then(|p| p.prepare_show(host, Shown::Kept));
+        let sc = p_lock.as_mut().and_then(|p| p.prepare_show(host, false, Shown::Kept));
         drop(p_lock);
         if let Some(sc) = sc {
             #[cfg(windows)]
@@ -2788,7 +2858,8 @@ pub(crate) fn present(
     if let Some(proxy) = proxy {
         // AMD's Present generates and schedules its own pair. LARP submits
         // exactly one real picture and never labels the individual presents.
-        let sc = p.prepare_show(host, Shown::Kept);
+        let with_ui = crate::fsrfg::ui_composition() && !crate::hdr::hdr_active();
+        let sc = p.prepare_show(host, with_ui, Shown::Kept);
         let (fence, sent) = (p.fence.clone(), p.sent + 1);
         drop(presenting);
         if let Some(sc) = sc {
@@ -2799,6 +2870,17 @@ pub(crate) fn present(
                 }
                 if proxy.markers_bound {
                     crate::antilag::end_of_frame();
+                }
+            }
+            if UI_DRAWN.load(Relaxed) {
+                let ui = held(&UI_TEXTURE).clone();
+                if let Some(ui) = ui {
+                    if let Err(why) = proxy.register_ui(Some((&ui, UI_STATE_FFX))) {
+                        static SAID: AtomicBool = AtomicBool::new(false);
+                        if !SAID.swap(true, Relaxed) {
+                            tracing::warn!(%why, "FSR frame generation: the interface not given as a UI texture (said once)");
+                        }
+                    }
                 }
             }
             // SAFETY: the proxy's current back buffer has been submitted.
@@ -2826,7 +2908,7 @@ pub(crate) fn present(
     let _chain = held(&PRESENT_CHAIN);
     let mut p_lock = held(&PRESENTING);
     let sc = p_lock.as_mut().and_then(|p| {
-        let sc = p.prepare_show(host, Shown::Generated(0));
+        let sc = p.prepare_show(host, false, Shown::Generated(0));
         // The steps start when the card has made that picture (`pacer`).
         p.anchor = pace_from_made().then_some((p.sent, now));
         let step = p.interval / (each + 1);
@@ -3145,7 +3227,7 @@ fn pacer() {
                         let _zone = larp_tracy::zone!("frame generation: show a waiting picture");
                         p.meter.skipped += skipped;
                         let interpolated = matches!(shown, Shown::Generated(_));
-                        p.prepare_show(host, shown).map(|sc| (sc, interpolated))
+                        p.prepare_show(host, false, shown).map(|sc| (sc, interpolated))
                     } else {
                         None
                     };
