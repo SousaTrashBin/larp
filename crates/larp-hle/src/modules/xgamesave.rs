@@ -200,12 +200,51 @@ fn version_number(name: &str) -> Option<u64> {
     digits.parse().ok()
 }
 
+/// Backoff (about 290 ms in all) for a save file another program holds for a
+/// moment: an antivirus scan, a cloud sync or the indexer opening it
+/// (`ERROR_ACCESS_DENIED`, `ERROR_SHARING_VIOLATION`, `ERROR_LOCK_VIOLATION`).
+/// Without it one such open fails the title's save ("COULDN'T SAVE").
+/// From Androtim/MiniXS (GPL-3.0-or-later).
+const TRANSIENT_FS_BACKOFFS_MS: [u64; 8] = [10, 20, 30, 40, 50, 50, 50, 50];
+
+fn is_transient_fs_error(e: &std::io::Error) -> bool {
+    const ERROR_ACCESS_DENIED: i32 = 5;
+    const ERROR_SHARING_VIOLATION: i32 = 32;
+    const ERROR_LOCK_VIOLATION: i32 = 33;
+    e.kind() == std::io::ErrorKind::PermissionDenied
+        || matches!(e.raw_os_error(), Some(ERROR_ACCESS_DENIED | ERROR_SHARING_VIOLATION | ERROR_LOCK_VIOLATION))
+}
+
+fn retry_transient_fs_with<T>(
+    mut op: impl FnMut() -> std::io::Result<T>,
+    mut sleep: impl FnMut(std::time::Duration),
+) -> std::io::Result<T> {
+    let mut backoff_ms = TRANSIENT_FS_BACKOFFS_MS.iter().copied();
+    loop {
+        match op() {
+            Ok(v) => return Ok(v),
+            Err(e) if is_transient_fs_error(&e) => {
+                let Some(ms) = backoff_ms.next() else {
+                    return Err(e);
+                };
+                sleep(std::time::Duration::from_millis(ms));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+/// `op`, tried again while it fails with a transient sharing error.
+fn retry_transient_fs<T>(op: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T> {
+    retry_transient_fs_with(op, std::thread::sleep)
+}
+
 /// Victory's recovery rule: establish a readable version before pruning
 /// any older one. A broken newer directory keeps its number, not its priority.
 fn current_in(dir: &Path, prune: bool) -> std::io::Result<Option<Version>> {
     let mut committed = Vec::new();
     let mut highest = 0;
-    for entry in std::fs::read_dir(dir)? {
+    for entry in retry_transient_fs(|| std::fs::read_dir(dir))? {
         let entry = entry?;
         let file = entry.file_name();
         let file = file.to_string_lossy();
@@ -221,7 +260,7 @@ fn current_in(dir: &Path, prune: bool) -> std::io::Result<Option<Version>> {
     committed.sort_unstable_by(|a, b| b.cmp(a));
     for (i, number) in committed.iter().enumerate() {
         let path = dir.join(format!("v{number}"));
-        let manifest = match std::fs::read(path.join(MANIFEST)) {
+        let manifest = match retry_transient_fs(|| std::fs::read(path.join(MANIFEST))) {
             Ok(bytes) => bytes,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
             Err(e) => return Err(e),
@@ -244,7 +283,7 @@ fn current_in(dir: &Path, prune: bool) -> std::io::Result<Option<Version>> {
         let mut sizes = Vec::with_capacity(blobs.len());
         let mut complete = true;
         for b in 0..blobs.len() {
-            match std::fs::metadata(path.join(b.to_string())) {
+            match retry_transient_fs(|| std::fs::metadata(path.join(b.to_string()))) {
                 Ok(m) if m.is_file() => sizes.push(m.len()),
                 Ok(_) => {
                     complete = false;
@@ -310,13 +349,15 @@ fn commit(
 ) -> std::io::Result<()> {
     let staged = dir.join(format!("v{number}.new"));
     if staged.exists() {
-        std::fs::remove_dir_all(&staged)?;
+        retry_transient_fs(|| std::fs::remove_dir_all(&staged))?;
     }
-    std::fs::create_dir_all(&staged)?;
+    retry_transient_fs(|| std::fs::create_dir_all(&staged))?;
     let write = |path: PathBuf, data: &[u8]| -> std::io::Result<()> {
-        let mut file = std::fs::File::create(path)?;
-        file.write_all(data)?;
-        file.sync_all()
+        retry_transient_fs(|| {
+            let mut file = std::fs::File::create(&path)?;
+            file.write_all(data)?;
+            file.sync_all()
+        })
     };
     for (i, (_, source)) in blobs.iter().enumerate() {
         let path = staged.join(i.to_string());
@@ -324,12 +365,12 @@ fn commit(
             Source::Data(data) => write(path, data)?,
             // Files are never changed in place, so sharing one is safe.
             Source::Kept(from) => std::fs::hard_link(from, &path)
-                .or_else(|_| std::fs::copy(from, &path).map(drop))?,
+                .or_else(|_| retry_transient_fs(|| std::fs::copy(from, &path).map(drop)))?,
         }
     }
     let names: Vec<&str> = blobs.iter().map(|(n, _)| *n).collect();
     write(staged.join(MANIFEST), &manifest(name, display, &names))?;
-    std::fs::rename(&staged, dir.join(format!("v{number}")))?;
+    retry_transient_fs(|| std::fs::rename(&staged, dir.join(format!("v{number}"))))?;
     Ok(())
 }
 
@@ -755,6 +796,45 @@ fn crash_after_migration_commit_does_not_duplicate_container() {
     assert_eq!(used, 4);
     assert_eq!(used_pruned, 4);
 }
+#[test]
+fn transient_sharing_errors_are_retried_then_given_up() {
+    let mut tries = 0;
+    let mut slept = Vec::new();
+    let out = retry_transient_fs_with(
+        || {
+            tries += 1;
+            if tries < 3 { Err(std::io::Error::from_raw_os_error(32)) } else { Ok(7) }
+        },
+        |d| slept.push(d.as_millis()),
+    );
+    assert_eq!(out.unwrap(), 7);
+    assert_eq!(slept, [10, 20]);
+
+    let mut tries = 0;
+    let err = retry_transient_fs_with(
+        || -> std::io::Result<()> {
+            tries += 1;
+            Err(std::io::Error::from_raw_os_error(33))
+        },
+        |_| {},
+    )
+    .unwrap_err();
+    assert_eq!(err.raw_os_error(), Some(33));
+    assert_eq!(tries, TRANSIENT_FS_BACKOFFS_MS.len() + 1);
+
+    let mut tries = 0;
+    let err = retry_transient_fs_with(
+        || -> std::io::Result<()> {
+            tries += 1;
+            Err(std::io::Error::from(std::io::ErrorKind::NotFound))
+        },
+        |_| panic!("a missing file is not retried"),
+    )
+    .unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
+    assert_eq!(tries, 1);
+}
+
 /// Deletes a container: renamed away (one step), then removed.
 fn delete(root: &Path, name: &str) -> HRESULT {
     let _saves = saves_write();
@@ -766,7 +846,7 @@ fn delete(root: &Path, name: &str) -> HRESULT {
     }
     let gone = dir.with_extension("gone");
     let _ = std::fs::remove_dir_all(&gone);
-    if let Err(e) = std::fs::rename(&dir, &gone) {
+    if let Err(e) = retry_transient_fs(|| std::fs::rename(&dir, &gone)) {
         return io_error(&dir, &e);
     }
     let _ = std::fs::remove_dir_all(&gone);
@@ -784,7 +864,7 @@ fn read(c: &Container, names: Option<Vec<String>>) -> Result<Vec<(String, Vec<u8
         .into_iter()
         .map(|name| {
             let i = version.blobs.iter().position(|b| *b == name).ok_or(BLOB_NOT_FOUND)?;
-            let data = std::fs::read(version.blob(i)).map_err(|e| io_error(&c.dir, &e))?;
+            let data = retry_transient_fs(|| std::fs::read(version.blob(i))).map_err(|e| io_error(&c.dir, &e))?;
             Ok((name, data))
         })
         .collect()
