@@ -287,7 +287,7 @@ pub fn enabled() -> bool {
 /// input can be timed from then (`b<seconds>`, `LARP_INPUT_SCRIPT`).
 struct Bench {
     at: [f32; 3],
-    heading: f32,
+    heading: Option<f32>,
     clock: (i32, i32),
     weather: u32,
     delay: Duration,
@@ -316,7 +316,7 @@ fn bench() -> Option<&'static Bench> {
                 .and_then(|s| s.trim().parse::<f64>().ok())
                 .and_then(|s| Duration::try_from_secs_f64(s.max(0.0)).ok())
                 .unwrap_or(Duration::from_secs(20));
-            Some(Bench { at: [n[0], n[1], n[2]], heading: n.get(3).copied().unwrap_or(0.0), clock, weather, delay })
+            Some(Bench { at: [n[0], n[1], n[2]], heading: n.get(3).copied(), clock, weather, delay })
         })
         .as_ref()
 }
@@ -422,17 +422,21 @@ unsafe fn bench_tick(f: &Found) {
             let _ = run(f, Ask::NeverWanted(true));
             call(f.set_weather_type, &[u64::from(b.weather), 0, 1, 1, u64::from(0.5f32.to_bits()), 0, 0]);
             call(f.set_weather_type_frozen, &[1]);
-            call(f.set_clock_time, &[b.clock.0 as u64, b.clock.1 as u64, 0, 1]);
-            call(f.pause_clock, &[1]);
         }
+        // Set at both steps, never paused: PAUSE_CLOCK reads its caller's
+        // script thread (null outside one, a crash from this tick); the
+        // clock moves the same few minutes in every run.
+        call(f.set_clock_time, &[b.clock.0 as u64, b.clock.1 as u64, 0, 1]);
         let at = place_cells(b.at);
         call(f.set_entity_coords, &[p[0], p[1], at[0], at[1], 0, 0, 0, 0]);
-        call(f.set_entity_heading, &[p[0], p[1], u64::from(b.heading.to_bits())]);
+        if let Some(h) = b.heading {
+            call(f.set_entity_heading, &[p[0], p[1], u64::from(h.to_bits())]);
+        }
         if step == 0 {
             let _ = BENCH_FIRST.set(Instant::now());
             BENCH_STEP.store(1, Ordering::Relaxed);
             tracing::info!(
-                "bench: spot {:?} heading {}, clock {:02}:{:02} stopped, weather {:#010x} frozen; again in 5 s",
+                "bench: spot {:?} heading {:?}, clock {:02}:{:02}, weather {:#010x} frozen; again in 5 s",
                 b.at,
                 b.heading,
                 b.clock.0,
