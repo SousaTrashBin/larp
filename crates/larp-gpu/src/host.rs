@@ -1796,6 +1796,48 @@ struct PresentsAhead {
 
 static PRESENTS_AHEAD: Mutex<Option<PresentsAhead>> = Mutex::new(None);
 
+/// `LARP_PRESENT_WAIT`: `1` waits after each present sent ahead until its
+/// submission has run; `3` waits, before the next late submission signals,
+/// for the previous present's submission; unset or `0`, no wait. Fewer frames
+/// in flight for less latency, at some throughput. From Androtim/MiniXS.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PresentWait {
+    Off,
+    AtPresent,
+    BeforeNextSubmit,
+}
+
+fn parse_present_wait(raw: Option<&str>) -> PresentWait {
+    match raw.map(str::trim) {
+        Some("1") => PresentWait::AtPresent,
+        Some("3") => PresentWait::BeforeNextSubmit,
+        _ => PresentWait::Off,
+    }
+}
+
+fn present_wait() -> PresentWait {
+    static MODE: OnceLock<PresentWait> = OnceLock::new();
+    *MODE.get_or_init(|| {
+        let raw = std::env::var("LARP_PRESENT_WAIT").ok();
+        let mode = parse_present_wait(raw.as_deref());
+        match mode {
+            PresentWait::Off => {
+                if let Some(v) = raw.as_deref().map(str::trim).filter(|v| !v.is_empty() && *v != "0") {
+                    tracing::warn!(value = v, "present: LARP_PRESENT_WAIT takes 0, 1 or 3; left off");
+                }
+            }
+            PresentWait::AtPresent => tracing::info!("present: each present waits until its submission has run (LARP_PRESENT_WAIT=1)"),
+            PresentWait::BeforeNextSubmit => {
+                tracing::info!("present: a late submission waits for the previous present's before it signals (LARP_PRESENT_WAIT=3)")
+            }
+        }
+        mode
+    })
+}
+
+/// The submission of the last present sent ahead, for `LARP_PRESENT_WAIT=3`.
+static PRESENT_PENDING: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 fn presents_ahead() -> std::sync::MutexGuard<'static, Option<PresentsAhead>> {
     PRESENTS_AHEAD.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -1803,6 +1845,9 @@ fn presents_ahead() -> std::sync::MutexGuard<'static, Option<PresentsAhead>> {
 /// A present sent ahead as submission `flown`, with `air` earlier ones not
 /// finished, whose `Present` took `call`.
 fn present_ahead(flown: u64, air: u64, call: std::time::Duration) {
+    if present_wait() == PresentWait::BeforeNextSubmit {
+        PRESENT_PENDING.store(flown, Ordering::Release);
+    }
     let mut p = presents_ahead();
     let p = p.get_or_insert_with(PresentsAhead::default);
     let us = call.as_micros() as u64;
@@ -11526,6 +11571,15 @@ impl Host {
         if let Some(check) = card.as_ref().and_then(|c| c.check.clone()) {
             lists.push(Some(check));
         }
+        if late && present_wait() == PresentWait::BeforeNextSubmit {
+            let pending = PRESENT_PENDING.load(Ordering::Acquire);
+            if pending != 0 && FINISHED.load(Ordering::Acquire) < pending {
+                let settling = std::time::Instant::now();
+                let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::RelayWait);
+                relay_wait(WHY_SYNC, |_| FINISHED.load(Ordering::Acquire) >= pending);
+                settled += settling.elapsed();
+            }
+        }
         self.sends_signal(&mut submitted, late);
         let prepared = std::time::Instant::now();
         // What the lists touch, kept with the flight for the other queue's
@@ -16682,6 +16736,10 @@ impl Host {
                 }
                 if flown != 0 {
                     present_ahead(flown, air, called.elapsed());
+                    if present_wait() == PresentWait::AtPresent && FINISHED.load(Ordering::Acquire) < flown {
+                        let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::RelayWait);
+                        relay_wait(WHY_SYNC, |_| FINISHED.load(Ordering::Acquire) >= flown);
+                    }
                 }
             }
             p.meter.frame(p.hwnd);
