@@ -624,7 +624,7 @@ fn drawn_ever(key: &str) -> bool {
     static DRAWN: OnceLock<std::collections::HashSet<String>> = OnceLock::new();
     DRAWN
         .get_or_init(|| {
-            let drawn = super::created::drawn_capped(usize::MAX);
+            let drawn = super::created::drawn();
             tracing::info!(
                 count = drawn.len(),
                 "pipelines: with the driver's own cache cold, the graphics pipelines drawn in earlier runs are made \
