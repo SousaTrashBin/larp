@@ -486,6 +486,25 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
     let _zone = larp_tracy::zone!("upscaler: FSR dispatch");
     // SAFETY: the title's description of this type.
     let title = unsafe { desc.cast::<DispatchUpscale>().read_unaligned() };
+    // The title's jitter, motion vector scale and reset, for the first dispatches and
+    // one in 600 after: a jitter that stays at zero leaves the upscaler nothing to
+    // reconstruct detail from (FSR docs, "Camera jitter").
+    {
+        static SEEN: AtomicU64 = AtomicU64::new(0);
+        let n = SEEN.fetch_add(1, Relaxed);
+        if n < 8 || n % 600 == 0 {
+            tracing::info!(
+                dispatch = n,
+                jitter = ?title.jitter,
+                vectors_scale = ?title.vectors_scale,
+                reset = title.reset,
+                sharpen = title.sharpen,
+                sharpness = title.sharpness,
+                pre_exposure = title.pre_exposure,
+                "FSR upscaling: the title's dispatch"
+            );
+        }
+    }
     let Some(runtime) = ctx.runtime.clone() else {
         SKIPPED.fetch_add(1, Relaxed);
         return ffx::ERROR;

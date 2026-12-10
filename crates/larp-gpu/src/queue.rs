@@ -1290,6 +1290,16 @@ extern "system" fn present(
     // still held a submission at a present" (once).
     release_held_at_present(crate::host::late());
     let frame = FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
+    // How many planes the title presents, said when it changes: with two, its
+    // interface comes as a plane of its own (`crate::planes`), which frame
+    // generation lays over every frame it shows instead of generating it.
+    {
+        static LAST_PLANES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(u32::MAX);
+        let was = LAST_PLANES.swap(planes, Ordering::Relaxed);
+        if was != planes {
+            tracing::info!(planes, was = (was != u32::MAX).then_some(was), frame, "present planes: the title presents {planes} plane(s)");
+        }
+    }
     if cfg!(feature = "diagnostics") && frame.is_power_of_two() {
         let (draws, dispatches) = crate::list::take_counts();
         let (drawn, dispatched) = {
