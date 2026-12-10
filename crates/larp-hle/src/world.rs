@@ -12,6 +12,7 @@
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use larp_game::hooks::{Function, Native, WorldNatives};
 use larp_game::settings::{CLOCK_TIMES, TIME_SCALES, WEATHERS, World};
@@ -118,6 +119,8 @@ struct Found {
     set_max_wanted_level: usize,
     set_police_ignore_player: usize,
     set_wanted_suppressed: usize,
+    set_entity_coords: usize,
+    set_entity_heading: usize,
     vehicle_spawn: usize,
     health_cheat: usize,
 }
@@ -250,7 +253,8 @@ pub unsafe fn install(base: usize, w: &WorldNatives) {
         set_vehicle_influences_wanted_level, set_vehicle_is_stolen, set_vehicle_tyres_can_burst,
         set_petrol_level_fraction, set_nitrous_level, set_vehicle_forward_speed, set_ped_can_be_knocked_off_vehicle,
         refill_ammo_in_current_ped_weapon, set_stamina_depletion_multiplier, set_player_wanted_level, set_time_scale,
-        get_max_wanted_level, set_max_wanted_level, set_police_ignore_player, set_wanted_suppressed;
+        get_max_wanted_level, set_max_wanted_level, set_police_ignore_player, set_wanted_suppressed,
+        set_entity_coords, set_entity_heading;
         vehicle_spawn, health_cheat
     );
     let _ = FOUND.set(found);
@@ -258,12 +262,190 @@ pub unsafe fn install(base: usize, w: &WorldNatives) {
 
 /// Whether the World page is wanted: `LARP_WORLD_MENU=1` (off by default).
 /// Off, the menu has no World page and nothing of the title is looked up.
+/// The benchmark spot (`LARP_BENCH_AT`) and the position log (`LARP_WHERE`)
+/// need the same calls, so either turns the lookup on too.
 pub fn enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
         std::env::var("LARP_WORLD_MENU")
             .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on" | "yes"))
+            || bench().is_some()
+            || where_every().is_some()
     })
+}
+
+/// The benchmark spot: the same place, facing, clock and weather at every
+/// run, so frame rates of two builds compare.
+///
+/// `LARP_BENCH_AT=x,y,z[,heading]` (metres, degrees), with
+/// `LARP_BENCH_CLOCK=hh:mm` (default 12:00, the clock then stopped),
+/// `LARP_BENCH_WEATHER=<type>` (default `extrasunny`, then frozen) and
+/// `LARP_BENCH_DELAY_S` (default 20: seconds after the first in-game tick
+/// once the pipelines' hold is over). The player is made invincible and
+/// never wanted, put at the spot, and put there again 5 s later (the
+/// ground streamed in by then); the place read back is logged. Scripted
+/// input can be timed from then (`b<seconds>`, `LARP_INPUT_SCRIPT`).
+struct Bench {
+    at: [f32; 3],
+    heading: f32,
+    clock: (i32, i32),
+    weather: u32,
+    delay: Duration,
+}
+
+fn bench() -> Option<&'static Bench> {
+    static BENCH: OnceLock<Option<Bench>> = OnceLock::new();
+    BENCH
+        .get_or_init(|| {
+            let spot = std::env::var("LARP_BENCH_AT").ok()?;
+            let n: Vec<f32> = spot.split(',').filter_map(|v| v.trim().parse().ok()).collect();
+            if n.len() < 3 {
+                tracing::warn!("world: LARP_BENCH_AT={spot:?} is not x,y,z[,heading]: no benchmark spot");
+                return None;
+            }
+            let clock = std::env::var("LARP_BENCH_CLOCK")
+                .ok()
+                .and_then(|c| {
+                    let (h, m) = c.trim().split_once(':')?;
+                    Some((h.parse::<i32>().ok()?.rem_euclid(24), m.parse::<i32>().ok()?.clamp(0, 59)))
+                })
+                .unwrap_or((12, 0));
+            let weather = joaat(std::env::var("LARP_BENCH_WEATHER").as_deref().unwrap_or("extrasunny").trim());
+            let delay = std::env::var("LARP_BENCH_DELAY_S")
+                .ok()
+                .and_then(|s| s.trim().parse::<f64>().ok())
+                .and_then(|s| Duration::try_from_secs_f64(s.max(0.0)).ok())
+                .unwrap_or(Duration::from_secs(20));
+            Some(Bench { at: [n[0], n[1], n[2]], heading: n.get(3).copied().unwrap_or(0.0), clock, weather, delay })
+        })
+        .as_ref()
+}
+
+/// The benchmark's steps: 0 none taken, 1 the spot taken once, 2 taken
+/// again and read back (done).
+static BENCH_STEP: AtomicU32 = AtomicU32::new(0);
+/// The first in-game tick after the pipelines' hold, and the moment of
+/// each benchmark step.
+static FIRST_TICK: OnceLock<Instant> = OnceLock::new();
+static BENCH_FIRST: OnceLock<Instant> = OnceLock::new();
+static BENCH_DONE: OnceLock<Instant> = OnceLock::new();
+
+/// How long ago the benchmark spot was taken for good; `None` before.
+pub fn since_bench() -> Option<Duration> {
+    BENCH_DONE.get().map(Instant::elapsed)
+}
+
+/// `LARP_WHERE=<seconds>` (`1` alone: every 5 s): the player's place
+/// logged that often, to choose a benchmark spot.
+fn where_every() -> Option<Duration> {
+    static EVERY: OnceLock<Option<Duration>> = OnceLock::new();
+    *EVERY.get_or_init(|| {
+        let v = std::env::var("LARP_WHERE").ok()?;
+        let s = v.trim().parse::<f64>().ok().filter(|s| *s > 0.0)?;
+        let s = if s == 1.0 { 5.0 } else { s };
+        Duration::try_from_secs_f64(s).ok()
+    })
+}
+
+/// A place's two cells: x and y, then z and 0.
+fn place_cells(at: [f32; 3]) -> [u64; 2] {
+    let x = u64::from(at[0].to_bits());
+    let y = u64::from(at[1].to_bits());
+    let z = u64::from(at[2].to_bits());
+    [x | (y << 32), z]
+}
+
+/// The place in two cells, as GET_ENTITY_COORDS gives it.
+fn cells_place(r: [u64; 4]) -> [f32; 3] {
+    [f32::from_bits(r[0] as u32), f32::from_bits((r[0] >> 32) as u32), f32::from_bits(r[1] as u32)]
+}
+
+/// The player's place, if there is a player.
+///
+/// # Safety
+/// As [`call`], with the handlers of `f`.
+unsafe fn player_place(f: &Found) -> Option<[f32; 3]> {
+    if f.get_entity_coords == 0 {
+        return None;
+    }
+    // SAFETY: as this function's contract.
+    unsafe {
+        let p = entity(call(f.player_ped_id, &[]))?;
+        Some(cells_place(call(f.get_entity_coords, &[p[0], p[1], 1])))
+    }
+}
+
+/// The benchmark's and the position log's part of a tick.
+///
+/// # Safety
+/// On the title's update thread, with the handlers of `f`.
+unsafe fn bench_tick(f: &Found) {
+    if larp_gpu::pipeline::holding_input() {
+        return;
+    }
+    let first = *FIRST_TICK.get_or_init(Instant::now);
+    if let Some(every) = where_every() {
+        static LAST: Mutex<Option<Instant>> = Mutex::new(None);
+        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+        if last.is_none_or(|l| l.elapsed() >= every) {
+            *last = Some(Instant::now());
+            // SAFETY: as this function's contract.
+            if let Some(p) = unsafe { player_place(f) } {
+                tracing::info!("where: {:.2},{:.2},{:.2} (LARP_BENCH_AT takes this, a heading after it)", p[0], p[1], p[2]);
+            }
+        }
+    }
+    let Some(b) = bench() else { return };
+    let step = BENCH_STEP.load(Ordering::Relaxed);
+    if step >= 2 {
+        return;
+    }
+    if f.set_entity_coords == 0 {
+        if BENCH_STEP.swap(2, Ordering::Relaxed) < 2 {
+            tracing::warn!("bench: no SET_ENTITY_COORDS handler in this build: no benchmark spot");
+        }
+        return;
+    }
+    let due = match step {
+        0 => first.elapsed() >= b.delay,
+        _ => BENCH_FIRST.get().is_some_and(|t| t.elapsed() >= Duration::from_secs(5)),
+    };
+    if !due {
+        return;
+    }
+    // SAFETY: as this function's contract, each call with its native's
+    // arguments.
+    unsafe {
+        let Some(p) = entity(call(f.player_ped_id, &[])) else { return };
+        if step == 0 {
+            let _ = run(f, Ask::Invincible(true));
+            let _ = run(f, Ask::NeverWanted(true));
+            call(f.set_weather_type, &[u64::from(b.weather), 0, 1, 1, u64::from(0.5f32.to_bits()), 0, 0]);
+            call(f.set_weather_type_frozen, &[1]);
+            call(f.set_clock_time, &[b.clock.0 as u64, b.clock.1 as u64, 0, 1]);
+            call(f.pause_clock, &[1]);
+        }
+        let at = place_cells(b.at);
+        call(f.set_entity_coords, &[p[0], p[1], at[0], at[1], 0, 0, 0, 0]);
+        call(f.set_entity_heading, &[p[0], p[1], u64::from(b.heading.to_bits())]);
+        if step == 0 {
+            let _ = BENCH_FIRST.set(Instant::now());
+            BENCH_STEP.store(1, Ordering::Relaxed);
+            tracing::info!(
+                "bench: spot {:?} heading {}, clock {:02}:{:02} stopped, weather {:#010x} frozen; again in 5 s",
+                b.at,
+                b.heading,
+                b.clock.0,
+                b.clock.1,
+                b.weather
+            );
+        } else {
+            let got = player_place(f);
+            let _ = BENCH_DONE.set(Instant::now());
+            BENCH_STEP.store(2, Ordering::Relaxed);
+            tracing::info!("bench: spot taken; the player reads back at {got:?} (asked {:?})", b.at);
+        }
+    }
 }
 
 /// Whether this build has the World page's calls.
@@ -371,6 +553,12 @@ fn entity(r: [u64; 4]) -> Option<[u64; 2]> {
 /// At the start of an in-game tick, on the title's update thread: what was
 /// asked, if anything.
 pub fn tick() {
+    if bench().is_some() || where_every().is_some() {
+        if let Some(found) = FOUND.get() {
+            // SAFETY: the update thread, with the handlers `install` found.
+            unsafe { bench_tick(found) };
+        }
+    }
     if !PENDING.load(Ordering::Relaxed) {
         return;
     }

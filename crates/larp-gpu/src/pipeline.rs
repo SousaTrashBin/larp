@@ -1023,6 +1023,12 @@ pub fn holding_input() -> bool {
     make::holding_input()
 }
 
+/// How long ago the menu's hold ended (`make::since_hold_ended`); `None`
+/// while it has not.
+pub fn since_hold_ended() -> Option<std::time::Duration> {
+    make::since_hold_ended()
+}
+
 /// Holds the calling title thread until every queued pipeline is made
 /// (`make::wait_until_all_made`).
 pub fn wait_until_all_made() {

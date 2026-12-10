@@ -1649,6 +1649,15 @@ static PHASES_HOOKED: AtomicBool = AtomicBool::new(false);
 /// When (host ms) the menu's hold ended; 0 while it has not.
 static HOLD_ENDED_MS: AtomicU64 = AtomicU64::new(0);
 
+/// When the menu's hold ended, whatever `LARP_KEEP_WORLD_LOAD` says: for
+/// scripted input timed from it (`LARP_INPUT_SCRIPT`, `h<seconds>`).
+static HOLD_ENDED_AT: OnceLock<Instant> = OnceLock::new();
+
+/// How long ago the menu's hold ended; `None` while it has not.
+pub fn since_hold_ended() -> Option<Duration> {
+    HOLD_ENDED_AT.get().map(Instant::elapsed)
+}
+
 /// The longest the world-load window stays open after the hold, in case the
 /// render phases are never built (a title left at its menu).
 const WORLD_LOAD_WINDOW_MS: u64 = 600_000;
@@ -1656,6 +1665,7 @@ const WORLD_LOAD_WINDOW_MS: u64 = 600_000;
 /// The menu's hold ended: opens the world-load window ([`in_world_load`]).
 /// The clock is read only with `LARP_KEEP_WORLD_LOAD=1`.
 fn note_hold_ended() {
+    let _ = HOLD_ENDED_AT.set(Instant::now());
     if keep_world_load() {
         HOLD_ENDED_MS.store(crate::host::now_ms().max(1), Ordering::Relaxed);
     }

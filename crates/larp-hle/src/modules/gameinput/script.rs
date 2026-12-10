@@ -10,6 +10,9 @@
 //! ```text
 //! <when> <what>
 //! <when>: <seconds>s since the process started | f<frame> (frames begun)
+//!         | h<seconds> since the pipelines' hold ended (the title's input
+//!         given back) | b<seconds> since the benchmark spot was taken
+//!         (`LARP_BENCH_AT`, `crate::world`)
 //! <what>: press <button> [<ms>]   down, held <ms> (150), up
 //!         down <button> | up <button>
 //!         stick <l|r> <x> <y>     -1 to 1, up positive; held until the
@@ -53,6 +56,8 @@ const PRESS: Duration = Duration::from_millis(150);
 enum When {
     Seconds(Duration),
     Frame(u64),
+    AfterHold(Duration),
+    AfterBench(Duration),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -92,6 +97,19 @@ impl fmt::Display for What {
 }
 
 fn when(word: &str) -> Result<When, String> {
+    let seconds_after = |rest: &str| {
+        rest.parse::<f64>()
+            .ok()
+            .filter(|s| *s >= 0.0)
+            .and_then(|s| Duration::try_from_secs_f64(s).ok())
+            .ok_or_else(|| format!("bad time `{word}`"))
+    };
+    if let Some(rest) = word.strip_prefix('h') {
+        return seconds_after(rest).map(When::AfterHold);
+    }
+    if let Some(rest) = word.strip_prefix('b') {
+        return seconds_after(rest).map(When::AfterBench);
+    }
     if let Some(frame) = word.strip_prefix('f') {
         frame
             .parse()
@@ -221,6 +239,8 @@ impl Scripted {
         let due = |s: &Step| match s.when {
             When::Seconds(at) => elapsed >= at,
             When::Frame(at) => frame >= at,
+            When::AfterHold(at) => larp_gpu::pipeline::since_hold_ended().is_some_and(|d| d >= at),
+            When::AfterBench(at) => crate::world::since_bench().is_some_and(|d| d >= at),
         };
         let (due, left): (Vec<Step>, Vec<Step>) =
             std::mem::take(&mut self.pending).into_iter().partition(due);

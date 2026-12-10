@@ -2329,6 +2329,13 @@ const HOOKS: &[Hooks] = &[Hooks {
         set_max_wanted_level: Native { rva: 0x3E9_0B70, hash: 0x11DC_91E6_D75B_42D3 },
         set_police_ignore_player: Native { rva: 0x3E9_0FF0, hash: 0x3CDC_5451_252F_7504 },
         set_wanted_suppressed: Native { rva: 0x3E9_1E30, hash: 0xBD98_CF67_6638_B3A1 },
+        // Between SET_ENTITY_COLLISION (title+0x3C1_3540) and the handlers
+        // of (entity, bool) that lead to SET_ENTITY_INVINCIBLE, in name
+        // order: the second of three that take (entity, place, f32, bool,
+        // i32, f32), as SET_ENTITY_COORDS_NO_OFFSET; and the one of
+        // (entity, f32) after them, SET_ENTITY_HEADING.
+        set_entity_coords: Native { rva: 0x3C1_3640, hash: 0x41ED_1695_DFC4_1002 },
+        set_entity_heading: Native { rva: 0x3C1_3B80, hash: 0xBA3B_9AE4_30D4_63F9 },
         // push rsi; sub rsp, 7E0h.
         vehicle_spawn: Function { rva: 0x301_1D30, entry: &[0x56, 0x48, 0x81, 0xEC, 0xE0, 0x07, 0x00, 0x00], rip_relative: &[] },
         // push rsi, rdi, rbx; sub rsp, 20h.
@@ -2416,6 +2423,11 @@ pub struct WorldNatives {
     pub set_max_wanted_level: Native,
     pub set_police_ignore_player: Native,
     pub set_wanted_suppressed: Native,
+    /// (entity, a place in two cells, f32, bool, i32, f32): the entity put
+    /// at the place (the benchmark's spot, `LARP_BENCH_AT`).
+    pub set_entity_coords: Native,
+    /// (entity, f32 degrees).
+    pub set_entity_heading: Native,
     /// `cheat_spawn_vehicle(model)`: what the title's vehicle cheats call
     /// (handlers 8, 9 and 11 to 15 of its cheat table, title+0x63B6D10,
     /// each `mov rcx, key; call`) with a model's key, the low 64 bits of
