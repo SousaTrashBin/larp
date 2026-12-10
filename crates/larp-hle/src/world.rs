@@ -285,12 +285,16 @@ pub fn enabled() -> bool {
 /// never wanted, put at the spot, and put there again 5 s later (the
 /// ground streamed in by then); the place read back is logged. Scripted
 /// input can be timed from then (`b<seconds>`, `LARP_INPUT_SCRIPT`).
+/// `LARP_BENCH_FREEZE=<from>,<to>` (seconds after that): the game's time
+/// scale 0 between them, traffic and pedestrians still, for screenshots
+/// two runs can be compared by; 1 again after.
 struct Bench {
     at: [f32; 3],
     heading: Option<f32>,
     clock: (i32, i32),
     weather: u32,
     delay: Duration,
+    freeze: Option<(Duration, Duration)>,
 }
 
 fn bench() -> Option<&'static Bench> {
@@ -316,9 +320,37 @@ fn bench() -> Option<&'static Bench> {
                 .and_then(|s| s.trim().parse::<f64>().ok())
                 .and_then(|s| Duration::try_from_secs_f64(s.max(0.0)).ok())
                 .unwrap_or(Duration::from_secs(20));
-            Some(Bench { at: [n[0], n[1], n[2]], heading: n.get(3).copied(), clock, weather, delay })
+            let freeze = std::env::var("LARP_BENCH_FREEZE").ok().and_then(|v| {
+                let (a, b) = v.trim().split_once(',')?;
+                let a = Duration::try_from_secs_f64(a.trim().parse::<f64>().ok()?.max(0.0)).ok()?;
+                let b = Duration::try_from_secs_f64(b.trim().parse::<f64>().ok()?.max(0.0)).ok()?;
+                (b > a).then_some((a, b))
+            });
+            Some(Bench { at: [n[0], n[1], n[2]], heading: n.get(3).copied(), clock, weather, delay, freeze })
         })
         .as_ref()
+}
+
+/// The freeze window's steps: 0 before it, 1 in it, 2 after.
+static FREEZE_STEP: AtomicU32 = AtomicU32::new(0);
+
+/// `LARP_BENCH_FREEZE`'s time scale: 0 once its window opens, 1 once it closes.
+fn bench_freeze(f: &Found, b: &Bench) {
+    let (Some((from, to)), Some(since)) = (b.freeze, since_bench()) else { return };
+    if f.set_time_scale == 0 {
+        return;
+    }
+    let step = FREEZE_STEP.load(Ordering::Relaxed);
+    let (want, scale) = match step {
+        0 if since >= from => (1, 0.0f32),
+        1 if since >= to => (2, 1.0f32),
+        _ => return,
+    };
+    // SAFETY: SET_TIME_SCALE's handler reads one f32 cell and writes the
+    // game's globals (no script thread read).
+    unsafe { call(f.set_time_scale, &[u64::from(scale.to_bits())]) };
+    FREEZE_STEP.store(want, Ordering::Relaxed);
+    tracing::info!("bench: time scale {scale} ({:.1} s after the spot)", since.as_secs_f64());
 }
 
 /// The benchmark's steps: 0 none taken, 1 the spot taken once, 2 taken
@@ -398,6 +430,7 @@ unsafe fn bench_tick(f: &Found) {
     let Some(b) = bench() else { return };
     let step = BENCH_STEP.load(Ordering::Relaxed);
     if step >= 2 {
+        bench_freeze(f, b);
         return;
     }
     if f.set_entity_coords == 0 {

@@ -40,9 +40,10 @@ if ($Walk -gt 0) {
     $lines += "b$Settle stick l 0 1"
     $lines += "b$($Settle + $Walk) stick l 0 0"
 }
-# Screenshots outside the recorded window (the PNG is made on a thread of its own, but the read-back
-# is a frame's work): standing at the spot before the walk, and where the walk and the spin end.
-$shotAt = @(($Settle - 4), ($Settle - 2), ($Settle + $Walk + $Spin + 2), ($Settle + $Walk + $Spin + 4))
+# Screenshots before the recorded window, with the world's time stopped (LARP_BENCH_FREEZE 1..8 s after
+# the spot: traffic and pedestrians still), so that two runs show the same scene; the camera has not
+# moved yet. Where the walk and the spin end differs run to run, so no shots there.
+$shotAt = @(5, 6, 7)
 foreach ($t in $shotAt) { $lines += "b$t shot" }
 if ($Spin -gt 0) {
     $lines += "b$($Settle + $Walk) stick r $SpinRate 0"
@@ -55,7 +56,8 @@ $envLines = @(
     "LARP_BENCH_CLOCK=$Clock",
     "LARP_BENCH_WEATHER=$Weather",
     "LARP_FRAME_RATE=$FrameRate",
-    'LARP_FRAME_GENERATION=off'
+    'LARP_FRAME_GENERATION=off',
+    'LARP_BENCH_FREEZE=1,8'
 )
 if ($At) { $envLines += "LARP_BENCH_AT=$At" } elseif (-not $Where) { throw '-At x,y,z[,heading] (or -Where to find a spot)' }
 if ($CardTimes) { $envLines += 'LARP_CARD_TIMES=1' }
@@ -139,7 +141,7 @@ for ($r = 1; $r -le $Runs; $r++) {
             '--process_name', $Exe, '--output_file', "`"$csv`"", '--delay', "$Settle", '--timed', "$record",
             '--terminate_after_timed', '--no_console_stats', '--stop_existing_session', '--session_name', 'larpbench')
         $p.WaitForExit()
-        Start-Sleep -Seconds 8
+        Start-Sleep -Seconds 2
         Copy-Item -LiteralPath $log -Destination (Join-Path $out "run$r.log")
         if (Test-Path "$log.err") { Copy-Item -LiteralPath "$log.err" -Destination (Join-Path $out "run$r.err.log") }
         $died = $launcher.HasExited -or (Select-String -LiteralPath @($log, "$log.err" | Where-Object { Test-Path $_ }) -Pattern 'host GPU failure|device removed' -Quiet)
