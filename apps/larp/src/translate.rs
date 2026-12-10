@@ -179,6 +179,14 @@ pub fn run(
     shader_replace::open().map_err(anyhow::Error::msg)?;
     // `LARP_HOST_MAX_WAVE=32`: translate as for a host whose waves have
     // at most 32 lanes (as the runtime does on such a card).
+    // `LARP_TRANSLATE_HOST=rdna`: the host facts the layer sets on an AMD RDNA card (waves of
+    // 32 and 64, native 16-bit ops), so that `LARP_TRANSLATE_DUMP` gives what it translates.
+    if std::env::var("LARP_TRANSLATE_HOST").is_ok_and(|v| v.trim() == "rdna") {
+        larp_shader::emit::set_host_amd(true);
+        larp_shader::emit::set_host_rdna(true);
+        larp_shader::emit::set_host_max_wave(64);
+        larp_shader::emit::set_host_native16(true);
+    }
     if let Some(n) = host_max_wave_from_env(std::env::var("LARP_HOST_MAX_WAVE").ok().as_deref()) {
         larp_shader::emit::set_host_max_wave(n);
     }
@@ -335,6 +343,17 @@ fn translate(
     let _zone = larp_tracy::zone!("translate (offline)", "{hash}");
     let example = || format!("{}{} #{hash}", path.display(), source.label());
     t.containers += 1;
+    // `LARP_TRANSLATE_DUMP=<dir>`: each container also through the layer's own path
+    // (`emit::translate`, with its retries and wave-wide forms), written as `<hash>.dxil`, to
+    // compile and compare offline (rga) what the game would run.
+    if let Ok(dir) = std::env::var("LARP_TRANSLATE_DUMP") {
+        match larp_shader::emit::translate(&bytes) {
+            Ok(shader) => {
+                let _ = std::fs::write(Path::new(&dir).join(format!("{hash}.dxil")), &shader.dxil);
+            }
+            Err(e) => t.lines.push(format!("{}  layer path: {e}", example())),
+        }
+    }
     let Ok(container) = Container::parse(&bytes) else {
         return t.fail("no DXIL part (SM5 or older)".into(), example);
     };
