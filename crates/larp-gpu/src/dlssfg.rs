@@ -2656,6 +2656,14 @@ pub(crate) fn present(
                             None
                         };
                         let [right, up, forward, position] = view.axes();
+                        {
+                            // The camera handed to the generation, one frame in 600: to check
+                            // its axes against where the player stands (`LARP_WHERE`).
+                            static N: AtomicU64 = AtomicU64::new(0);
+                            if N.fetch_add(1, Relaxed) % 600 == 0 {
+                                tracing::info!(?position, ?forward, ?up, ?right, "frame generation: camera");
+                            }
+                        }
                         let frame = crate::fsrfg::Frame {
                             swap_chain,
                             depth: &inputs.copies.depth,
