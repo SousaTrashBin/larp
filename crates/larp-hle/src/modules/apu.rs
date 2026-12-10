@@ -5,15 +5,28 @@
 //! A title connects once for one kind of processing, gets a block of memory
 //! for its packets and output, and then queues per-stream commands
 //! (activate, process, reset, deactivate) and dequeues one result per
-//! command. We decode each command when it is queued, so its result is ready
-//! at once; the order of results is the order of commands.
+//! command; the order of results is the order of commands.
+//!
+//! By default each command is decoded when it is queued, so its result is
+//! ready at once. With `LARP_APU_ASYNC=1` (or `LARP_AUDIO_OFFLOAD=1`) they run
+//! on decoder threads instead, as the console's decoder works beside the
+//! title's CPU: the title's mixer thread queues a packet and comes back for its
+//! result (`PENDING_RESULTS` until it is done). A stream's commands always run
+//! on one thread, in order (`LARP_APU_THREADS`, default 4, 1..=16). The
+//! connection's event is set only once every result up to a `SIGNAL` command's
+//! is done. From Androtim/MiniXS (ReTerryDavis/ReVIctory #37,
+//! GPL-3.0-or-later).
 #![allow(non_snake_case)]
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::alloc::Layout;
+use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::ffi::c_void;
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::mpsc::{SyncSender, sync_channel};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::thread::JoinHandle;
 
 use opus_pure::OpusDecoder;
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
@@ -24,7 +37,10 @@ use super::xgameruntime::{HRESULT, S_OK};
 use crate::{HleModule, hle_export};
 
 const E_NOTIMPL: HRESULT = 0x8000_4001_u32 as i32;
+const E_FAIL: HRESULT = 0x8000_4005_u32 as i32;
 const E_OUTOFMEMORY: HRESULT = 0x8007_000E_u32 as i32;
+/// Commands a decoder thread's queue holds before the title waits to queue more.
+const WORKER_QUEUE_CAPACITY: usize = 2048;
 const QUEUE_FULL: HRESULT = 0x8AC8_1000_u32 as i32;
 /// No result yet, which titles poll for.
 pub(crate) const PENDING_RESULTS: HRESULT = 0x8AC8_1001_u32 as i32;
@@ -133,28 +149,250 @@ unsafe impl Send for ApuResult {}
 pub struct Connection {
     memory: *mut u8,
     layout: Layout,
-    event: HANDLE,
     options: u32,
     per_stream: u32,
     /// `XApuProcessType`, and the frames of each converted output.
     process: u32,
     chunk: usize,
+    /// Commands run on the decoder threads ([`asynchronous`]), else when queued.
+    asynchronous: bool,
+    shared: Arc<Shared>,
     state: Mutex<State>,
 }
 
+/// What a connection's commands share with the decoder threads.
+struct Shared {
+    /// The connection's address, a key for the diagnostics log alone.
+    #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+    connection_addr: usize,
+    /// The result event (a `HANDLE`), 0 for none.
+    event: usize,
+    /// One state per stream; a stream's commands run on one thread in order
+    /// (`stream % threads`), so its lock is not contended.
+    streams: Vec<Mutex<Option<Stream>>>,
+    /// The results with an event, in command order, and whether each one's
+    /// command asked for the event (`SIGNAL`): the event is set only once all
+    /// results up to such a command are done. Not held while decoding.
+    pending_signals: Mutex<VecDeque<(Arc<Slot>, bool)>>,
+    /// Commands queued and not done yet.
+    in_flight: AtomicU32,
+}
+
 struct State {
-    streams: Vec<Option<Stream>>,
     /// Results not yet dequeued, per stream.
     queued: Vec<u32>,
-    results: VecDeque<ApuResult>,
+    results: VecDeque<Arc<Slot>>,
     commands: u32,
     dequeued: u32,
-    /// Reusable Opus decode scratch buffer shared across commands on this connection.
-    pcm_scratch: Vec<f32>,
+}
+
+/// One command's result, published once the command is done.
+struct Slot {
+    done: AtomicBool,
+    result: Mutex<ApuResult>,
+}
+
+impl Slot {
+    fn is_done(&self) -> bool {
+        self.done.load(Ordering::Acquire)
+    }
 }
 
 fn lock(c: &Connection) -> std::sync::MutexGuard<'_, State> {
     c.state.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// A command as a decoder thread runs it.
+enum Command {
+    Activate { channels: u32, start_pitch: f32 },
+    Deactivate,
+    Reset { decoder_only: bool },
+    Notify,
+    Process(Process),
+}
+
+struct Job {
+    shared: Arc<Shared>,
+    options: u32,
+    process: u32,
+    chunk: usize,
+    stream: usize,
+    command: Command,
+    slot: Arc<Slot>,
+}
+
+// SAFETY: a process command's pointers are into the connection's memory, which
+// `XApuDisconnect` frees only once `shared.in_flight` is 0.
+unsafe impl Send for Job {}
+
+/// `LARP_AUDIO_OFFLOAD` / `LARP_APU_ASYNC`: either `1` turns the decoder
+/// threads on, a `0` in either keeps them off.
+fn async_enabled_from(global: Option<&str>, module: Option<&str>) -> bool {
+    let on = |v: Option<&str>| v.is_some_and(|v| v.trim() == "1");
+    let off = |v: Option<&str>| v.is_some_and(|v| v.trim() == "0");
+    (on(global) || on(module)) && !off(global) && !off(module)
+}
+
+/// Whether commands run on the decoder threads (never in unit tests).
+fn asynchronous() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let global = std::env::var("LARP_AUDIO_OFFLOAD").ok();
+        let module = std::env::var("LARP_APU_ASYNC").ok();
+        let on = !cfg!(test) && async_enabled_from(global.as_deref(), module.as_deref());
+        if on {
+            tracing::info!(threads = threads(), "audio decoder: Opus decoded on decoder threads (LARP_APU_ASYNC)");
+        }
+        on
+    })
+}
+
+/// `LARP_APU_THREADS` (default 4, 1..=16).
+fn threads() -> usize {
+    std::env::var("LARP_APU_THREADS")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .map_or(4, |n| n.clamp(1, 16))
+}
+
+/// The decoder threads: a stream's commands go to thread `stream % count`.
+struct WorkerPool {
+    senders: Vec<Mutex<Option<SyncSender<Job>>>>,
+    #[allow(dead_code)]
+    handles: Mutex<Vec<JoinHandle<()>>>,
+}
+
+impl WorkerPool {
+    fn new(count: usize, queue_capacity: usize) -> Self {
+        let count = count.max(1);
+        let mut senders = Vec::with_capacity(count);
+        let mut handles = Vec::with_capacity(count);
+        for i in 0..count {
+            let (tx, rx) = sync_channel::<Job>(queue_capacity.max(1));
+            match std::thread::Builder::new().name(format!("larp-apu-{i}")).spawn(move || {
+                raise_priority();
+                while let Ok(job) = rx.recv() {
+                    run_job(job);
+                }
+            }) {
+                Ok(handle) => {
+                    senders.push(Mutex::new(Some(tx)));
+                    handles.push(handle);
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, worker = i, "audio decoder: decoder thread not started");
+                    senders.push(Mutex::new(None));
+                }
+            }
+        }
+        Self { senders, handles: Mutex::new(handles) }
+    }
+
+    /// Queues `job` on its stream's thread; the job back if that thread is gone.
+    fn submit(&self, stream: usize, job: Job) -> Result<(), Job> {
+        let tx = self.senders[stream % self.senders.len()].lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let Some(tx) = tx else {
+            return Err(job);
+        };
+        tx.send(job).map_err(|e| e.0)
+    }
+}
+
+/// The process's decoder threads, made on first use and never joined (a join at
+/// exit could wait under the loader lock).
+fn workers() -> &'static WorkerPool {
+    static WORKERS: OnceLock<WorkerPool> = OnceLock::new();
+    WORKERS.get_or_init(|| WorkerPool::new(threads(), WORKER_QUEUE_CAPACITY))
+}
+
+/// Decoder threads run above the title's ordinary ones, as the mixer waits on them.
+fn raise_priority() {
+    use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_HIGHEST};
+    // SAFETY: the current thread's pseudo-handle.
+    unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST) };
+}
+
+thread_local! {
+    /// Opus decode scratch, one per thread that decodes.
+    static PCM_SCRATCH: RefCell<Vec<f32>> = const { RefCell::new(Vec::new()) };
+}
+
+fn with_pcm_scratch<R>(f: impl FnOnce(&mut Vec<f32>) -> R) -> R {
+    PCM_SCRATCH.with(|cell| f(&mut cell.borrow_mut()))
+}
+
+/// Runs one command (a panic in it gives `E_FAIL`), publishes its result, and
+/// sets the event once every result up to a `SIGNAL` command's is done.
+fn run_job(job: Job) {
+    let Job { shared, options, process: process_kind, chunk, stream, command, slot } = job;
+    let mut result = *slot.result.lock().unwrap_or_else(|e| e.into_inner());
+    let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let mut guard = shared.streams[stream].lock().unwrap_or_else(|e| e.into_inner());
+        match command {
+            Command::Activate { channels, start_pitch } => {
+                tracing::debug!(stream, channels, process = process_kind, "audio stream activated");
+                result.error = if guard.is_some() {
+                    ALREADY_ACTIVE
+                } else {
+                    match Stream::new(process_kind, channels, start_pitch) {
+                        Some(s) => {
+                            *guard = Some(s);
+                            S_OK
+                        }
+                        None => {
+                            tracing::warn!(stream, channels, process = process_kind, "audio decoder: a stream of these channels is not taken");
+                            E_INVALIDARG
+                        }
+                    }
+                };
+            }
+            Command::Deactivate => {
+                *guard = None;
+                #[cfg(feature = "diagnostics")]
+                opus_log(shared.connection_addr as *const Connection, stream, None);
+            }
+            Command::Reset { decoder_only } => {
+                if let Some(s) = guard.as_mut() {
+                    s.reset(decoder_only);
+                }
+            }
+            Command::Notify => {}
+            Command::Process(command) => {
+                match guard.as_mut() {
+                    Some(Stream { decoder: Some(d), converter: None, .. }) => {
+                        with_pcm_scratch(|pcm| process(d, options, &command, pcm, &mut result));
+                    }
+                    Some(s) => with_pcm_scratch(|pcm| s.convert(options, chunk, &command, pcm, &mut result)),
+                    None => result.error = INVALID_STREAM,
+                }
+                #[cfg(feature = "diagnostics")]
+                opus_log(shared.connection_addr as *const Connection, stream, Some(result.frames));
+            }
+        }
+    }));
+    if ran.is_err() {
+        tracing::error!(stream, "audio decoder: a command panicked");
+        result.error = E_FAIL;
+    }
+    report(&result.id, process_kind, &result);
+    *slot.result.lock().unwrap_or_else(|e| e.into_inner()) = result;
+    slot.done.store(true, Ordering::Release);
+    if shared.event != 0 {
+        let mut signal = false;
+        {
+            let mut pending = shared.pending_signals.lock().unwrap_or_else(|e| e.into_inner());
+            while pending.front().is_some_and(|(s, _)| s.is_done()) {
+                if let Some((_, asked)) = pending.pop_front() {
+                    signal |= asked;
+                }
+            }
+        }
+        if signal {
+            // SAFETY: the connection's event, closed only once `in_flight` is 0.
+            unsafe { SetEvent(shared.event as HANDLE) };
+        }
+    }
+    shared.in_flight.fetch_sub(1, Ordering::AcqRel);
 }
 
 pub extern "system" fn XApuConnect(
@@ -210,30 +448,39 @@ pub extern "system" fn XApuConnect(
         options = input.options,
         "audio decoder connected"
     );
-    let connection = Box::new(Connection {
+    let raw = Box::into_raw(Box::new(Connection {
         memory,
         layout,
-        event,
         options: input.options,
         per_stream: input.commands_per_stream,
         process: input.process,
         chunk: input.frames_per_output as usize,
+        asynchronous: asynchronous(),
+        shared: Arc::new(Shared {
+            connection_addr: 0,
+            event: event as usize,
+            streams: (0..streams).map(|_| Mutex::new(None)).collect(),
+            pending_signals: Mutex::new(VecDeque::new()),
+            in_flight: AtomicU32::new(0),
+        }),
         state: Mutex::new(State {
-            streams: (0..streams).map(|_| None).collect(),
             queued: vec![0; streams],
             results: VecDeque::new(),
             commands: 0,
             dequeued: 0,
-            pcm_scratch: Vec::new(),
         }),
-    });
+    }));
+    // SAFETY: just made, not shared yet.
+    if let Some(s) = Arc::get_mut(unsafe { &mut (*raw).shared }) {
+        s.connection_addr = raw as usize;
+    }
     // SAFETY: checked non-null.
     unsafe {
         output.write(ConnectOutput {
             memory: memory.cast(),
             result_event: event,
         });
-        handle.write(Box::into_raw(connection));
+        handle.write(raw);
     }
     S_OK
 }
@@ -244,9 +491,26 @@ pub extern "system" fn XApuDisconnect(handle: *mut Connection) -> HRESULT {
     }
     // SAFETY: made by `XApuConnect`; disconnected once.
     let connection = unsafe { Box::from_raw(handle) };
-    if !connection.event.is_null() {
-        // SAFETY: our event.
-        unsafe { CloseHandle(connection.event) };
+    // Commands still on the decoder threads write into the connection's memory
+    // and set its event: both are let go only once none is left.
+    let started = std::time::Instant::now();
+    let mut spins = 0u32;
+    while connection.shared.in_flight.load(Ordering::Acquire) != 0 {
+        if started.elapsed() > std::time::Duration::from_secs(5) {
+            tracing::warn!("audio decoder: commands still running at disconnect; the connection's memory is kept");
+            std::mem::forget(connection);
+            return S_OK;
+        }
+        spins = spins.saturating_add(1);
+        if spins <= 64 {
+            std::thread::yield_now();
+        } else {
+            std::thread::sleep(std::time::Duration::from_micros(200));
+        }
+    }
+    if connection.shared.event != 0 {
+        // SAFETY: our event; no decoder thread sets it once `in_flight` is 0.
+        unsafe { CloseHandle(connection.shared.event as HANDLE) };
     }
     // SAFETY: allocated in `XApuConnect` with this layout.
     unsafe { std::alloc::dealloc(connection.memory, connection.layout) };
@@ -266,13 +530,13 @@ pub extern "system" fn XApuEnqueueCommand(
     let (connection, id) = unsafe { (&*handle, command.read_unaligned()) };
     let mut state = lock(connection);
     let stream = id.stream as usize;
-    if stream >= state.streams.len() {
+    if stream >= state.queued.len() {
         return INVALID_STREAM;
     }
     if state.queued[stream] >= connection.per_stream {
         return QUEUE_FULL;
     }
-    let mut result = ApuResult {
+    let result = ApuResult {
         id,
         state: 0,
         state_data: 0,
@@ -285,67 +549,52 @@ pub extern "system" fn XApuEnqueueCommand(
         input_length: 0,
         input: std::ptr::null(),
     };
-    let state_ref = &mut *state;
-    let slot = &mut state_ref.streams[stream];
-    match id.kind {
+    let command = match id.kind {
         ACTIVATE => {
             // SAFETY: an activate command is this struct.
             let activate = unsafe { command.cast::<Activate>().read_unaligned() };
-            let (channels, start_pitch) = (activate.channels, activate.start_pitch);
-            tracing::debug!(stream, channels, process = connection.process, "audio stream activated");
-            result.error = if slot.is_some() {
-                ALREADY_ACTIVE
-            } else {
-                match Stream::new(connection.process, channels, start_pitch) {
-                    Some(s) => {
-                        *slot = Some(s);
-                        S_OK
-                    }
-                    None => {
-                        tracing::warn!(stream, channels, process = connection.process, "audio decoder: a stream of these channels is not taken");
-                        E_INVALIDARG
-                    }
-                }
-            };
+            Command::Activate { channels: activate.channels, start_pitch: activate.start_pitch }
         }
-        DEACTIVATE => {
-            *slot = None;
-            #[cfg(feature = "diagnostics")]
-            opus_log(handle, stream, None);
-        }
-        RESET => {
-            if let Some(s) = slot {
-                s.reset(id.options & RESET_DECODER != 0);
-            }
-        }
-        NOTIFY => {}
-        PROCESS => {
-            // SAFETY: a process command is this struct.
-            let command = unsafe { command.cast::<Process>().read_unaligned() };
-            match slot {
-                Some(Stream { decoder: Some(d), converter: None, .. }) => {
-                    process(d, connection.options, &command, &mut state_ref.pcm_scratch, &mut result);
-                }
-                Some(s) => s.convert(connection, &command, &mut state_ref.pcm_scratch, &mut result),
-                None => result.error = INVALID_STREAM,
-            }
-            #[cfg(feature = "diagnostics")]
-            opus_log(handle, stream, Some(result.frames));
-        }
+        DEACTIVATE => Command::Deactivate,
+        RESET => Command::Reset { decoder_only: id.options & RESET_DECODER != 0 },
+        NOTIFY => Command::Notify,
+        // SAFETY: a process command is this struct.
+        PROCESS => Command::Process(unsafe { command.cast::<Process>().read_unaligned() }),
         _ => return INVALID_COMMAND,
-    }
-    report(&id, connection.process, &result);
+    };
+    let slot = Arc::new(Slot { done: AtomicBool::new(false), result: Mutex::new(result) });
+    let job = Job {
+        shared: connection.shared.clone(),
+        options: connection.options,
+        process: connection.process,
+        chunk: connection.chunk,
+        stream,
+        command,
+        slot: slot.clone(),
+    };
     state.queued[stream] += 1;
     state.commands = state.commands.wrapping_add(1);
-    state.results.push_back(result);
+    state.results.push_back(slot.clone());
+    if connection.shared.event != 0 {
+        let signal = id.options & SIGNAL != 0;
+        connection.shared.pending_signals.lock().unwrap_or_else(|e| e.into_inner()).push_back((slot, signal));
+    }
     if !total.is_null() {
         // SAFETY: optional out parameter.
         unsafe { total.write(state.commands) };
     }
-    if id.options & SIGNAL != 0 && !connection.event.is_null() {
-        // SAFETY: our event.
-        unsafe { SetEvent(connection.event) };
+    connection.shared.in_flight.fetch_add(1, Ordering::AcqRel);
+    // `state` stays locked while the job is queued, so each thread's queue
+    // keeps the order of `state.results` when titles queue from several threads
+    // (the decoder threads never take `state`).
+    if connection.asynchronous {
+        if let Err(job) = workers().submit(stream, job) {
+            run_job(job);
+        }
+    } else {
+        run_job(job);
     }
+    drop(state);
     S_OK
 }
 
@@ -424,7 +673,8 @@ impl Stream {
     /// comes out once there is one (all there is, with `Flush`).
     fn convert(
         &mut self,
-        connection: &Connection,
+        options: u32,
+        chunk: usize,
         command: &Process,
         pcm: &mut Vec<f32>,
         result: &mut ApuResult,
@@ -462,7 +712,7 @@ impl Stream {
                     let chunks = bytes.as_chunks::<4>().0;
                     let count = chunks.len() / channels;
                     converter.input.reserve(count * channels);
-                    if connection.options & DEINTERLEAVED_INPUT != 0 && channels == 2 {
+                    if options & DEINTERLEAVED_INPUT != 0 && channels == 2 {
                         for i in 0..count {
                             converter.input.push(f32::from_le_bytes(chunks[i]));
                             converter.input.push(f32::from_le_bytes(chunks[count + i]));
@@ -481,8 +731,7 @@ impl Stream {
         let used = converter.run(command.target_pitch, command.pitch_ramp);
         let used_here = used.min(total_input_frames);
 
-        let chunk = connection.chunk;
-        let deinterleaved = connection.options & DEINTERLEAVED_OUTPUT != 0 && channels == 2;
+        let deinterleaved = options & DEINTERLEAVED_OUTPUT != 0 && channels == 2;
         let ready = converter.output.len() / channels;
         let flush = command.id.options & FLUSH != 0;
         let mut give = if ready >= chunk { chunk } else if flush { ready } else { 0 };
@@ -733,9 +982,13 @@ pub extern "system" fn XApuDequeueResult(handle: *mut Connection, out: *mut ApuR
     }
     // SAFETY: a connection from `XApuConnect`.
     let mut state = lock(unsafe { &*handle });
-    let Some(result) = state.results.pop_front() else {
+    if !state.results.front().is_some_and(|s| s.is_done()) {
+        return PENDING_RESULTS;
+    }
+    let Some(slot) = state.results.pop_front() else {
         return PENDING_RESULTS;
     };
+    let result = *slot.result.lock().unwrap_or_else(|e| e.into_inner());
     let stream = result.id.stream as usize;
     state.queued[stream] -= 1;
     state.dequeued = state.dequeued.wrapping_add(1);
@@ -754,7 +1007,7 @@ pub extern "system" fn XApuGetResultCount(handle: *mut Connection, total: *mut u
         // SAFETY: optional out parameter.
         unsafe { total.write(state.dequeued) };
     }
-    state.results.len() as u32
+    state.results.iter().take_while(|s| s.is_done()).count() as u32
 }
 
 pub(crate) fn module() -> HleModule {
@@ -900,6 +1153,79 @@ mod tests {
             assert_eq!(given, 143);
             assert_eq!(XApuDisconnect(handle), S_OK);
         }
+    }
+
+    #[test]
+    fn async_switches() {
+        assert!(!async_enabled_from(None, None));
+        assert!(async_enabled_from(Some("1"), None));
+        assert!(async_enabled_from(None, Some(" 1 ")));
+        assert!(!async_enabled_from(Some("1"), Some("0")));
+        assert!(!async_enabled_from(Some("0"), Some("1")));
+        assert!(!async_enabled_from(Some("yes"), None));
+    }
+
+    /// On the decoder threads, results come back in command order across
+    /// streams, `PENDING_RESULTS` until the head one is done, and the counts
+    /// are those of the synchronous path.
+    #[test]
+    fn decoder_threads_keep_command_order() {
+        let (handle, base) = connect(CONVERT_PCM, 256, 0);
+        // SAFETY: just connected.
+        unsafe { (*handle).asynchronous = true };
+        let dequeue = |handle: *mut Connection| -> ApuResult {
+            let started = std::time::Instant::now();
+            loop {
+                let mut result = std::mem::MaybeUninit::<ApuResult>::zeroed();
+                match XApuDequeueResult(handle, result.as_mut_ptr()) {
+                    // SAFETY: written above.
+                    S_OK => return unsafe { result.assume_init() },
+                    PENDING_RESULTS => {
+                        assert!(started.elapsed().as_secs() < 10, "a command never finished");
+                        std::thread::yield_now();
+                    }
+                    e => panic!("dequeue failed: {e:#x}"),
+                }
+            }
+        };
+        for stream in 0..2 {
+            let start = activate(stream, 1, 1.0);
+            assert_eq!(XApuEnqueueCommand(handle, (&raw const start).cast(), std::ptr::null_mut()), S_OK);
+        }
+        for stream in 0..2 {
+            let r = dequeue(handle);
+            let (s, error) = (r.id.stream, r.error);
+            assert_eq!((s, error), (stream, S_OK));
+        }
+        let samples: Vec<f32> = (0..300).map(|i| i as f32).collect();
+        // SAFETY: inside the connection memory.
+        unsafe { std::ptr::copy_nonoverlapping(samples.as_ptr().cast::<u8>(), base, samples.len() * 4) };
+        for round in 0..3u32 {
+            for stream in 0..2 {
+                let mut command = Process {
+                    id: id(PROCESS, stream),
+                    pitch_ramp: 0.0,
+                    target_pitch: 1.0,
+                    first_frame: 0,
+                    frame_count: 300,
+                    input_length: 1200,
+                    input: base,
+                    output_length: 256 * 4,
+                    output: base.wrapping_add(0x1_0000 + 0x1000 * stream as usize),
+                };
+                command.id.sequence = round;
+                assert_eq!(XApuEnqueueCommand(handle, (&raw const command).cast(), std::ptr::null_mut()), S_OK);
+            }
+            for stream in 0..2 {
+                let r = dequeue(handle);
+                let (s, sequence, error, frames) = (r.id.stream, r.id.sequence, r.error, r.frames);
+                assert_eq!((s, sequence, error), (stream, round, S_OK));
+                // 299, 343, then 387 converted: an output of 256 each time.
+                assert_eq!(frames, 256, "round {round} stream {stream}");
+            }
+        }
+        assert_eq!(XApuGetResultCount(handle, std::ptr::null_mut()), 0);
+        assert_eq!(XApuDisconnect(handle), S_OK);
     }
 
     /// Opus decoded and converted at pitch 2: half the frames, in outputs.
