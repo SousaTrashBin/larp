@@ -18,6 +18,8 @@
 //!         stick <l|r> <x> <y>     -1 to 1, up positive; held until the
 //!                                 next; 0 0 hands it back to the host
 //!         trigger <l|r> <v>       0 to 1; 0 hands it back to the host
+//!         shot                    F12's full-size screenshot of the next
+//!                                 frame (`LARP_SCREENSHOT_DIR`)
 //! ```
 //!
 //! Buttons: A, B, X, Y, MENU, VIEW, UP, DOWN, LEFT, RIGHT, LEFT_SHOULDER,
@@ -68,6 +70,8 @@ enum What {
     /// Left (0) or right (1), x, y.
     Stick(usize, f32, f32),
     Trigger(usize, f32),
+    /// A full-size screenshot of the next presented frame (F12's).
+    Shot,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -92,6 +96,7 @@ impl fmt::Display for What {
             What::Up(b) => write!(f, "up {}", button_name(b)),
             What::Stick(s, x, y) => write!(f, "stick {} {x} {y}", side_name(s)),
             What::Trigger(s, v) => write!(f, "trigger {} {v}", side_name(s)),
+            What::Shot => write!(f, "shot"),
         }
     }
 }
@@ -166,6 +171,7 @@ fn what(words: &[&str]) -> Result<What, String> {
         ["up", b] => What::Up(button(b)?),
         ["stick", s, x, y] => What::Stick(side(s)?, level(x, -1.0)?, level(y, -1.0)?),
         ["trigger", s, v] => What::Trigger(side(s)?, level(v, 0.0)?),
+        ["shot"] => What::Shot,
         _ => return Err("not a step (press, down, up, stick, trigger)".into()),
     })
 }
@@ -269,6 +275,11 @@ impl Scripted {
                 }
                 What::Stick(s, x, y) => self.sticks[s] = (x != 0.0 || y != 0.0).then_some((x, y)),
                 What::Trigger(s, v) => self.triggers[s] = (v != 0.0).then_some(v),
+                What::Shot => {
+                    if !larp_gpu::capture::request_screenshot() {
+                        tracing::warn!("input script: screenshot not asked for (one was asked for under the cool-down)");
+                    }
+                }
             }
         }
     }
