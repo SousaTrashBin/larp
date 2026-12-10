@@ -961,10 +961,11 @@ void main(uint3 group_id : SV_GroupID, uint t : SV_GroupIndex)
     // turned normal over the quad.
     uint cb2 = table_slot(table0, 736u);
     precise float s4 = cb_float(cb2, 0x620u), s2 = cb_float(cb2, 0x6c0u), s3 = cb_float(cb2, 0x6c4u);
-    precise float f24 = 1.0f / (s3 - s2);
+    precise float f24 = (s3 == s2) ? 0.0f : (1.0f / (s3 - s2));
     precise float3 own = float3(r16, r17, r9);
     precise float3 l0 = quad_turned(p.quad, own), l1 = quad_turned(p.quad + 1u, own), l2 = quad_turned(p.quad + 2u, own);
-    precise float hr = 1.0f / ((abs(r17) + abs(r16)) + abs(r9));
+    precise float l1sum = (abs(r17) + abs(r16)) + abs(r9);
+    precise float hr = 1.0f / max(l1sum, 1e-12f);
     precise float k3 = mul_legacy(r16, hr), k4 = mul_legacy(r17, hr), k10 = saturate(mul_legacy(r9, -hr));
     k3 = (0.0f <= k3) ? k10 : -k10;
     k4 = (0.0f <= k4) ? k10 : -k10;
