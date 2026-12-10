@@ -292,12 +292,39 @@ impl<'a> InMemory<'a> {
     }
 }
 
+/// Whether `name`'s file name (after the last `/` or `\\`) is
+/// `input_icons.gfx`, `gamepad_icons.gfx`, or either stem with a `_<suffix>`,
+/// in any case: only those movies are answered with a redrawn copy, so a
+/// movie that happens to match a stored icon movie is left alone. From
+/// Androtim/MiniXS.
+fn is_icon_movie_name(name: &str) -> bool {
+    const STEMS: [&[u8]; 2] = [b"input_icons", b"gamepad_icons"];
+    let base = name.rsplit(['/', '\\']).next().unwrap_or(name).as_bytes();
+    let Some(stem_end) = base.len().checked_sub(4) else {
+        return false;
+    };
+    let (stem, ext) = base.split_at(stem_end);
+    if !ext.eq_ignore_ascii_case(b".gfx") {
+        return false;
+    }
+    STEMS.iter().any(|&prefix| {
+        stem.eq_ignore_ascii_case(prefix)
+            || (stem.len() > prefix.len() + 1
+                && stem[..prefix.len()].eq_ignore_ascii_case(prefix)
+                && stem[prefix.len()] == b'_')
+    })
+}
+
 /// The address text for one of our movies, tagged with the name the movie
 /// was asked for by. With the store's own tag in the text instead, the
-/// title's screen stayed black (Series 1.0.2.1, measured).
+/// title's screen stayed black (Series 1.0.2.1, measured). The tag is
+/// `darner_` and the name's colons become `_`, so the text holds exactly the
+/// two colons the store's own does and no path parser takes the tag for a
+/// device prefix (from Androtim/MiniXS).
 fn address_text(movie: &[u8], name: &str) -> Option<CString> {
+    let name = name.replace(':', "_");
     CString::new(format!(
-        "memory:${:016X},{},0:darner:{name}",
+        "memory:${:016X},{},0:darner_{name}",
         movie.as_ptr().addr(),
         movie.len()
     ))
@@ -451,6 +478,14 @@ fn redrawn(original: &[u8], style: Style) -> Option<&'static [u8]> {
 ///
 /// `memory` names bytes the title holds readable for this call.
 unsafe fn keep(memory: &InMemory) {
+    // Our own copies coming back through the store are not icon movies to
+    // redraw again.
+    if memory.tag.starts_with("darner_") || memory.tag.starts_with("darner:") {
+        return;
+    }
+    if kept().drawn.iter().any(|d| d.redrawn.as_ptr().addr() == memory.address) {
+        return;
+    }
     // SAFETY: forwarded from the caller; the slice does not outlive this call.
     let mut redrawn_movies = [None; 2];
     if let Some(original) = unsafe { movie_slice(memory) } {
@@ -485,6 +520,9 @@ fn served(memory: &InMemory, style: Style) -> Option<&'static [u8]> {
         .and_then(|stored| stored.redrawn[usize::from(style == Style::PlayStation)])
 }
 
+/// Whether a movie was left alone by [`is_icon_movie_name`] yet (logged once).
+static SKIPPED: AtomicBool = AtomicBool::new(false);
+
 /// Answers a movie that loads the icon movie by name with our copy.
 fn serve(title: &Title, out: *mut UiString, name: UiString, memory: &InMemory) {
     let Some(style) = current_style() else { return };
@@ -492,9 +530,16 @@ fn serve(title: &Title, out: *mut UiString, name: UiString, memory: &InMemory) {
         return;
     };
     // SAFETY: the name in the caller's record, owned by the caller.
-    let Some(text) =
-        unsafe { UiText::read(name) }.and_then(|name| address_text(movie, name.as_str()))
-    else {
+    let Some(name) = (unsafe { UiText::read(name) }) else {
+        return;
+    };
+    if !is_icon_movie_name(name.as_str()) {
+        if !SKIPPED.swap(true, Ordering::Relaxed) {
+            tracing::warn!(tag = memory.tag, name = name.as_str(), "prompts: a movie that is not the icon movie matches a stored one; left alone");
+        }
+        return;
+    }
+    let Some(text) = address_text(movie, name.as_str()) else {
         return;
     };
     // SAFETY: the title's own string assignment on the answer string, the
@@ -608,14 +653,14 @@ mod tests {
     fn our_address_text_parses_back_to_our_movie() {
         let movie = [1u8; 9];
 
-        let text = address_text(&movie, "our.movie").unwrap();
+        let text = address_text(&movie, "gamepad_icons.gfx").unwrap();
 
         assert_eq!(
             InMemory::parse(text.to_str().unwrap()),
             Some(InMemory {
                 address: movie.as_ptr().addr(),
                 len: 9,
-                tag: "darner:our.movie",
+                tag: "darner_gamepad_icons.gfx",
             })
         );
     }
@@ -720,7 +765,7 @@ mod tests {
                 })
                 .is_ok()
         );
-        let name = block(b"our.movie");
+        let name = block(b"ui/gamepad_icons.gfx");
         let icons = icon_movie(&known_icons());
         let again = icons.clone();
         let other = [&b"GFX\x0b"[..], &13u32.to_le_bytes(), &[0; 5]].concat();
@@ -733,7 +778,7 @@ mod tests {
         let served = ask(3, &name, &one);
         assert_eq!(served.len(), 1);
         let ours = InMemory::parse(&served[0]).unwrap();
-        assert_eq!(ours.tag, "darner:our.movie");
+        assert_eq!(ours.tag, "darner_ui/gamepad_icons.gfx");
         assert_ne!(ours.address, icons.as_ptr().addr());
         // Only a movie loaded by a movie is answered with the copy.
         assert_eq!(ask(2, &name, &one), [""; 0]);
@@ -751,5 +796,33 @@ mod tests {
         assert_eq!(ask(0, &name, &replaced), [""; 0]);
         assert_eq!(ask(3, &name, &one), [""; 0]);
         assert_eq!(ask(3, &name, &two), served);
+
+        // A movie by another name matching the stored one is left alone.
+        assert_eq!(ask(3, &block(b"ui/hud.gfx"), &two), [""; 0]);
+
+        // Our own copy handed back through the store is not kept again.
+        let ours_back = in_memory(&icons, "darner_ui/gamepad_icons.gfx");
+        assert_eq!(ask(0, &name, &ours_back), [""; 0]);
+        assert_eq!(ask(3, &name, &ours_back), [""; 0]);
+        assert_eq!(ask(3, &name, &two), served);
+    }
+
+    #[test]
+    fn only_icon_movie_names_are_served() {
+        for name in ["gamepad_icons.gfx", "INPUT_ICONS.GFX", "ui/input_icons_ps.gfx", "a\\gamepad_icons_x.gfx"] {
+            assert!(super::is_icon_movie_name(name), "{name}");
+        }
+        for name in ["", ".gfx", "hud.gfx", "gamepad_icons", "gamepad_icons_.gfx", "gamepad_iconsx.gfx", "input_icons.swf"] {
+            assert!(!super::is_icon_movie_name(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn our_tag_has_no_colon_of_its_own() {
+        let movie = [1u8; 9];
+        let text = address_text(&movie, "device:a:b.gfx").unwrap();
+        let text = text.to_str().unwrap();
+        assert_eq!(text.matches(':').count(), 2);
+        assert_eq!(InMemory::parse(text).unwrap().tag, "darner_device_a_b.gfx");
     }
 }
