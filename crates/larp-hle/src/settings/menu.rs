@@ -194,8 +194,18 @@ enum ControlRow {
     WheelInvert,
     VehicleAutoCenter,
     KeyboardDriving,
+    DualSenseSpeaker,
+    DualSenseSpeakerVolume,
     Bind(usize),
     ResetDefaults,
+}
+
+fn control_start_idx(row: ControlRow) -> Option<usize> {
+    match row {
+        ControlRow::DualSenseSpeaker => super::extra::start("ds_speaker"),
+        ControlRow::DualSenseSpeakerVolume => super::extra::start("speaker_gain"),
+        _ => None,
+    }
 }
 
 fn control_rows() -> Vec<ControlRow> {
@@ -207,6 +217,8 @@ fn control_rows() -> Vec<ControlRow> {
         ControlRow::WheelInvert,
         ControlRow::VehicleAutoCenter,
         ControlRow::KeyboardDriving,
+        ControlRow::DualSenseSpeaker,
+        ControlRow::DualSenseSpeakerVolume,
     ];
     for i in 0..mouse::CONTROLS.len() {
         rows.push(ControlRow::Bind(i));
@@ -968,6 +980,9 @@ fn act_on(s: &mut State, act: u32) {
 }
 
 fn control_choice_count(row: ControlRow) -> usize {
+    if let Some(i) = control_start_idx(row) {
+        return super::extra::STARTS[i].values.len();
+    }
     match row {
         ControlRow::Enabled
         | ControlRow::InvertY
@@ -976,11 +991,15 @@ fn control_choice_count(row: ControlRow) -> usize {
         | ControlRow::ResetDefaults => 2,
         ControlRow::VehicleAutoCenter | ControlRow::Profile => 3,
         ControlRow::Sensitivity => SENS_STEPS.len(),
+        ControlRow::DualSenseSpeaker | ControlRow::DualSenseSpeakerVolume => 0,
         ControlRow::Bind(_) => 0,
     }
 }
 
-fn control_current_edit_idx(row: ControlRow) -> usize {
+fn control_current_edit_idx(s: &State, row: ControlRow) -> usize {
+    if let Some(i) = control_start_idx(row) {
+        return super::extra::current(s, i);
+    }
     match row {
         ControlRow::Profile => mouse::Profile::ALL
             .iter()
@@ -996,6 +1015,7 @@ fn control_current_edit_idx(row: ControlRow) -> usize {
             mouse::AutoCenterMode::On => 2,
         },
         ControlRow::KeyboardDriving => usize::from(mouse::keyboard_driving_wanted()),
+        ControlRow::DualSenseSpeaker | ControlRow::DualSenseSpeakerVolume => 0,
         ControlRow::ResetDefaults => 0,
         ControlRow::Bind(_) => 0,
     }
@@ -1003,6 +1023,21 @@ fn control_current_edit_idx(row: ControlRow) -> usize {
 
 fn control_edit_choice_text(row: ControlRow, idx: usize) -> String {
     match row {
+        ControlRow::DualSenseSpeaker => {
+            if idx == 0 {
+                super::extra::name("menu.choice.on").to_owned()
+            } else {
+                format!("{} (HDMI)", super::extra::name("menu.choice.off"))
+            }
+        }
+        ControlRow::DualSenseSpeakerVolume => {
+            if let Some(i) = control_start_idx(row) {
+                let vals = super::extra::STARTS[i].values;
+                super::extra::name(vals[idx.min(vals.len() - 1)].1).to_owned()
+            } else {
+                String::new()
+            }
+        }
         ControlRow::Profile => mouse::Profile::ALL[idx.min(mouse::Profile::ALL.len() - 1)]
             .label()
             .to_owned(),
@@ -1036,6 +1071,28 @@ fn control_edit_choice_text(row: ControlRow, idx: usize) -> String {
 }
 
 fn apply_control_edit(s: &mut State, row: ControlRow, idx: usize) {
+    if let Some(i) = control_start_idx(row) {
+        if super::extra::current(s, i) == idx {
+            return;
+        }
+        super::extra::set(s, i, idx);
+        let choice = control_edit_choice_text(row, idx);
+        let msg = match row {
+            ControlRow::DualSenseSpeaker => {
+                if crate::modules::gameinput::dualsense_speaker_live() {
+                    format!("DualSense speaker -> {choice} (menu_style.ini)")
+                } else {
+                    format!("DualSense speaker -> {choice} at next start (menu_style.ini)")
+                }
+            }
+            ControlRow::DualSenseSpeakerVolume => {
+                format!("DualSense speaker volume -> {choice} (menu_style.ini)")
+            }
+            _ => unreachable!(),
+        };
+        s.menu.note = Some(msg);
+        return;
+    }
     let res = match row {
         ControlRow::Profile => {
             let p = mouse::Profile::ALL[idx.min(mouse::Profile::ALL.len() - 1)];
@@ -1128,6 +1185,7 @@ fn apply_control_edit(s: &mut State, row: ControlRow, idx: usize) {
             }),
             _ => return,
         },
+        ControlRow::DualSenseSpeaker | ControlRow::DualSenseSpeakerVolume => return,
         ControlRow::Bind(_) => return,
     };
     match res {
@@ -1179,6 +1237,16 @@ fn act_on_controls(s: &mut State, act: u32) {
     } else if act & (RIGHT | NEXT_PAGE) != 0 {
         s.menu.page = (TAB_CONTROLS + 1) % page_count();
     } else if act & CONFIRM != 0 {
+        if let Some(i) = control_start_idx(cur)
+            && super::extra::fixed(i)
+        {
+            s.menu.note = Some(larp_core::i18n::format(
+                "menu.note.fixed_by_env",
+                &[&super::extra::STARTS[i].first.unwrap_or("")],
+            ));
+            keep_cursor_in_view(s);
+            return;
+        }
         match cur {
             ControlRow::Enabled if mouse::controls_mode() == mouse::ControlsMode::Pad => {
                 s.menu.note = Some(
@@ -1196,9 +1264,14 @@ fn act_on_controls(s: &mut State, act: u32) {
                 );
             }
             _ => {
-                s.menu.edit = Some(control_current_edit_idx(cur));
+                s.menu.edit = Some(control_current_edit_idx(s, cur));
             }
         }
+    } else if act & RESET != 0
+        && let Some(i) = control_start_idx(cur)
+        && !super::extra::fixed(i)
+    {
+        apply_control_edit(s, cur, super::extra::default_of(&super::extra::STARTS[i]));
     } else if act & BACK != 0 {
         close(s);
         return;
@@ -1437,9 +1510,35 @@ fn title_row(page: usize) -> Row {
     row(Band::Title, title)
 }
 
-fn control_row_info(item: ControlRow) -> (&'static str, String, &'static str, &'static str) {
+fn control_row_info(s: &State, item: ControlRow) -> (&'static str, String, &'static str, &'static str) {
     let on_off = |v: bool| if v { "on".to_owned() } else { "off".to_owned() };
     match item {
+        ControlRow::DualSenseSpeaker => {
+            let i = control_start_idx(item).expect("ds_speaker in STARTS");
+            let tag = if super::extra::fixed(i) {
+                "env"
+            } else if crate::modules::gameinput::dualsense_speaker_live() {
+                "now"
+            } else {
+                "restart"
+            };
+            (
+                larp_core::i18n::text("look.start.ds_speaker.label"),
+                control_edit_choice_text(item, super::extra::current(s, i)),
+                tag,
+                larp_core::i18n::text("look.start.ds_speaker.about"),
+            )
+        }
+        ControlRow::DualSenseSpeakerVolume => {
+            let i = control_start_idx(item).expect("speaker_gain in STARTS");
+            let tag = if super::extra::fixed(i) { "env" } else { "now" };
+            (
+                larp_core::i18n::text("look.start.speaker_gain.label"),
+                control_edit_choice_text(item, super::extra::current(s, i)),
+                tag,
+                larp_core::i18n::text("look.start.speaker_gain.about"),
+            )
+        }
         ControlRow::Profile => (
             "Controls profile",
             mouse::profile().label().to_owned(),
@@ -1536,7 +1635,7 @@ fn show_controls(s: &State) {
             continue;
         };
         let selected = top + slot == at;
-        let (label, value, tag, _) = control_row_info(item);
+        let (label, value, tag, _) = control_row_info(s, item);
         let label_tone = if selected { Tone::Heading } else { Tone::Text };
         let mut spans = vec![span(LABEL_AT, label, label_tone)];
         let tag_tone = match tag {
@@ -1555,7 +1654,8 @@ fn show_controls(s: &State) {
             ));
             spans.push(span(WHEN_AT, tag, tag_tone));
         } else {
-            spans.push(span(VALUE_AT, value, Tone::Value));
+            let value_tone = if tag == "env" { Tone::Fixed } else { Tone::Value };
+            spans.push(span(VALUE_AT, value, value_tone));
             spans.push(span(WHEN_AT, tag, tag_tone));
         }
         rows.push(row(
@@ -1569,9 +1669,9 @@ fn show_controls(s: &State) {
     }
 
     rows.push(rule());
-    let selected_about = list
-        .get(at)
-        .map(|&item| control_row_info(item).3)
+    let selected_item = list.get(at).copied();
+    let selected_about = selected_item
+        .map(|item| control_row_info(s, item).3)
         .unwrap_or("");
     let mut about = wrap(selected_about, (COLUMNS - 2) as usize);
     about.resize(ABOUT_ROWS, String::new());
@@ -1579,40 +1679,78 @@ fn show_controls(s: &State) {
         rows.push(row(Band::Plain, vec![span(1, line, Tone::Text)]));
     }
 
-    let effect_text = if s.menu.rebind.is_some() {
-        "Press any keyboard key or Mouse3/4/5 to bind. Esc cancels; Delete clears the binding.".to_owned()
-    } else if let Some(ControlRow::Bind(i)) = list.get(at).copied() {
-        format!(
-            "Default: {}. Applies immediately and updates controls.ini (keycap prompts update on restart).",
-            mouse::CONTROLS[i].default_text
+    let (effect_text, effect_tone) = if s.menu.rebind.is_some() {
+        (
+            "Press any keyboard key or Mouse3/4/5 to bind. Esc cancels; Delete clears the binding."
+                .to_owned(),
+            Tone::Later,
+        )
+    } else if let Some(item) = selected_item
+        && let Some(i) = control_start_idx(item)
+    {
+        if super::extra::fixed(i) {
+            (
+                larp_core::i18n::format(
+                    "look.start.fixed_by",
+                    &[&super::extra::STARTS[i].first.unwrap_or("")],
+                ),
+                Tone::Fixed,
+            )
+        } else {
+            match item {
+                ControlRow::DualSenseSpeaker => {
+                    if crate::modules::gameinput::dualsense_speaker_live() {
+                        (
+                            "Applies immediately and updates menu_style.ini (Off sends police radio back to HDMI)."
+                                .to_owned(),
+                            Tone::Now,
+                        )
+                    } else {
+                        (
+                            "Updates menu_style.ini; takes effect at the next start.".to_owned(),
+                            Tone::Later,
+                        )
+                    }
+                }
+                ControlRow::DualSenseSpeakerVolume => (
+                    "Applies immediately and updates menu_style.ini. Default: -4 dB.".to_owned(),
+                    Tone::Now,
+                ),
+                _ => unreachable!(),
+            }
+        }
+    } else if let Some(ControlRow::Bind(i)) = selected_item {
+        (
+            format!(
+                "Default: {}. Applies immediately and updates controls.ini (keycap prompts update on restart).",
+                mouse::CONTROLS[i].default_text
+            ),
+            Tone::Now,
         )
     } else {
-        "Applies immediately and updates controls.ini. Hotkeys while captured: [ / ] adjust sensitivity."
-            .to_owned()
+        (
+            "Applies immediately and updates controls.ini. Hotkeys while captured: [ / ] adjust sensitivity."
+                .to_owned(),
+            Tone::Now,
+        )
     };
     let mut effect = wrap(&effect_text, (COLUMNS - 2) as usize);
     effect.resize(EFFECT_ROWS, String::new());
     for line in effect.into_iter().take(EFFECT_ROWS) {
-        rows.push(row(
-            Band::Plain,
-            vec![span(
-                1,
-                line,
-                if s.menu.rebind.is_some() {
-                    Tone::Later
-                } else {
-                    Tone::Now
-                },
-            )],
-        ));
+        rows.push(row(Band::Plain, vec![span(1, line, effect_tone)]));
     }
 
     let max_status = (COLUMNS - 2) as usize;
+    let default_file = if selected_item.and_then(control_start_idx).is_some() {
+        super::menu_path(&s.path)
+    } else {
+        mouse::controls_path()
+    };
     let mut status = s
         .menu
         .note
         .clone()
-        .unwrap_or_else(|| format!("File: {}", mouse::controls_path().display()));
+        .unwrap_or_else(|| format!("File: {}", default_file.display()));
     if status.len() > max_status {
         let keep = max_status.saturating_sub(3);
         let tail: String = status
@@ -2080,6 +2218,70 @@ mod tests {
             .map(|&i| super::super::look::untested_order(s.opts[i].def.key))
             .collect();
         assert!(orders.windows(2).all(|w| w[0] < w[1]));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn classic_controls_tab_exposes_and_persists_dualsense_speaker_rows() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("larp-menu-ds-speaker-{}-{stamp}", std::process::id()));
+        let mut s = test_state(&dir);
+
+        let rows = control_rows();
+        let speaker_pos = rows
+            .iter()
+            .position(|r| matches!(r, ControlRow::DualSenseSpeaker))
+            .expect("DualSenseSpeaker row missing");
+        let volume_pos = rows
+            .iter()
+            .position(|r| matches!(r, ControlRow::DualSenseSpeakerVolume))
+            .expect("DualSenseSpeakerVolume row missing");
+        assert!(speaker_pos < VISIBLE && volume_pos < VISIBLE);
+        assert_eq!(control_choice_count(ControlRow::DualSenseSpeaker), 2);
+        assert_eq!(control_choice_count(ControlRow::DualSenseSpeakerVolume), 9);
+
+        // Labels and formatted choices must fit the classic panel columns.
+        for row in [ControlRow::DualSenseSpeaker, ControlRow::DualSenseSpeakerVolume] {
+            let (label, value, _, _) = control_row_info(&s, row);
+            assert!(label.chars().count() < (VALUE_AT - LABEL_AT) as usize, "{label}");
+            assert!(value.chars().count() + 4 < (WHEN_AT - VALUE_AT) as usize, "{value}");
+        }
+
+        // Toggle DualSense speaker Off via classic edit flow and verify menu_style.ini sync.
+        s.menu.cursor[TAB_CONTROLS] = speaker_pos;
+        act_on_controls(&mut s, CONFIRM);
+        assert_eq!(s.menu.edit, Some(0)); // default: on
+        act_on_controls(&mut s, RIGHT);
+        assert_eq!(s.menu.edit, Some(1)); // off (HDMI)
+        act_on_controls(&mut s, CONFIRM);
+        assert_eq!(s.menu.edit, None);
+        assert_eq!(value(&s, "ds_speaker").as_deref(), Some("0"));
+        assert_eq!(
+            super::super::extra::current(&s, super::super::extra::start("ds_speaker").unwrap()),
+            1
+        );
+
+        // Step DualSense speaker volume down from default (-4 dB, idx 4) to -12 dB (idx 1).
+        s.menu.cursor[TAB_CONTROLS] = volume_pos;
+        act_on_controls(&mut s, CONFIRM);
+        assert_eq!(s.menu.edit, Some(4));
+        act_on_controls(&mut s, LEFT);
+        act_on_controls(&mut s, LEFT);
+        act_on_controls(&mut s, LEFT);
+        assert_eq!(s.menu.edit, Some(1));
+        act_on_controls(&mut s, CONFIRM);
+        assert_eq!(value(&s, "speaker_gain").as_deref(), Some("-12"));
+
+        // Resetting back to default omits keys from menu_style.ini (matching New F10).
+        act_on_controls(&mut s, RESET);
+        assert_eq!(value(&s, "speaker_gain"), None);
+        s.menu.cursor[TAB_CONTROLS] = speaker_pos;
+        act_on_controls(&mut s, RESET);
+        assert_eq!(value(&s, "ds_speaker"), None);
+
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

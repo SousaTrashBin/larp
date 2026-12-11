@@ -137,6 +137,37 @@ pub fn set_dualsense_haptics_gain_db(db: f32) {
     haptics::set_gain_db(db);
 }
 
+/// Toggles DualSense built-in speaker routing live from the F10 menu.
+/// Switching off returns police radio to the main audio output (HDMI) immediately.
+pub fn set_dualsense_speaker(on: bool) -> bool {
+    #[cfg(windows)]
+    {
+        haptics::set_speaker_live(on)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = on;
+        false
+    }
+}
+
+/// Whether DualSense built-in speaker hooks are installed for live toggling.
+pub fn dualsense_speaker_live() -> bool {
+    #[cfg(windows)]
+    {
+        haptics::is_speaker_hooked()
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+/// Updates the DualSense built-in speaker gain live in dB from the F10 menu.
+pub fn set_dualsense_speaker_gain_db(db: f32) {
+    haptics::set_speaker_gain_db(db);
+}
+
 /// Updates the DualSense adaptive trigger effect intensity live from the F10 menu
 /// (`"strong"`, `"medium"`, `"weak"`, or `"off"`).
 pub fn set_dualsense_trigger_intensity(spec: &str) {

@@ -354,13 +354,25 @@ impl Outcome {
 /// painting), and not live DualSense controls (`ds_trigger_strength`,
 /// `ds_lightbar`, `haptics_gain`, or `ds_haptics` while the mixer hook is active).
 fn start_needs_restart(key: &str) -> bool {
-    start_needs_restart_with_haptics(key, crate::modules::gameinput::dualsense_haptics_live())
+    start_needs_restart_with_dualsense(
+        key,
+        crate::modules::gameinput::dualsense_haptics_live(),
+        crate::modules::gameinput::dualsense_speaker_live(),
+    )
 }
 
+#[cfg(test)]
 fn start_needs_restart_with_haptics(key: &str, haptics_live: bool) -> bool {
-    !matches!(key, "display_mode" | "ds_trigger_strength" | "ds_lightbar" | "haptics_gain")
-        && !key.starts_with("panel_")
+    start_needs_restart_with_dualsense(key, haptics_live, haptics_live)
+}
+
+fn start_needs_restart_with_dualsense(key: &str, haptics_live: bool, speaker_live: bool) -> bool {
+    !matches!(
+        key,
+        "display_mode" | "ds_trigger_strength" | "ds_lightbar" | "haptics_gain" | "speaker_gain"
+    ) && !key.starts_with("panel_")
         && !(key == "ds_haptics" && haptics_live)
+        && !(key == "ds_speaker" && speaker_live)
 }
 
 /// Whether the Controls values to import wait for the next start: keyboard
@@ -937,8 +949,11 @@ mod tests {
         assert!(!start_needs_restart("panel_anything"));
         assert!(!start_needs_restart("ds_lightbar"));
         assert!(!start_needs_restart("haptics_gain"));
+        assert!(!start_needs_restart("speaker_gain"));
         assert!(!start_needs_restart_with_haptics("ds_haptics", true));
         assert!(start_needs_restart_with_haptics("ds_haptics", false));
+        assert!(!start_needs_restart_with_dualsense("ds_speaker", true, true));
+        assert!(start_needs_restart_with_dualsense("ds_speaker", true, false));
         assert!(start_needs_restart("advisor"));
     }
 
