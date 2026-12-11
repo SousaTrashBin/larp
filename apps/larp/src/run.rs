@@ -907,7 +907,7 @@ pub fn menu_choices(
     };
     let settings = storage.with_file_name("settings.ini");
     let value = |key: &str| larp_hle::settings::menu_value(&settings, key);
-    let vars: [(&str, &'static str, fn(&str) -> Option<&'static str>); 18] = [
+    let vars: [(&str, &'static str, fn(&str) -> Option<&'static str>); 20] = [
         ("controls", "LARP_CONTROLS", |v| match v {
             "mnk" => Some("mnk"),
             "pad" => Some("pad"),
@@ -952,6 +952,23 @@ pub fn menu_choices(
             "10" => Some("10"),
             "12" => Some("12"),
             "14" => Some("14"),
+            _ => None,
+        }),
+        ("ds_speaker", "LARP_DS_SPEAKER", |v| match v {
+            "0" => Some("0"),
+            "1" => Some("1"),
+            _ => None,
+        }),
+        ("speaker_gain", "LARP_SPEAKER_GAIN_DB", |v| match v {
+            "-16" => Some("-16"),
+            "-12" => Some("-12"),
+            "-9" => Some("-9"),
+            "-6" => Some("-6"),
+            "-4" => Some("-4"),
+            "-2" => Some("-2"),
+            "0" => Some("0"),
+            "2" => Some("2"),
+            "4" => Some("4"),
             _ => None,
         }),
         ("mfg_unlocker", "LARP_MFG_UNLOCKER", |v| (v == "1").then_some("1")),

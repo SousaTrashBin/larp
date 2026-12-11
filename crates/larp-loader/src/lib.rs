@@ -26,6 +26,7 @@ mod crash;
 mod crash_dump;
 mod detour;
 mod hooks;
+pub mod pad_speaker;
 pub mod prepare;
 pub mod ps5_rumble;
 pub mod vehicle_notch;

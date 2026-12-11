@@ -114,6 +114,28 @@ pub(super) const STARTS: &[Start] = &[
         ],
         first: Some("LARP_HAPTICS_GAIN_DB"),
     },
+    Start {
+        key: "ds_speaker",
+        store: Store::Menu,
+        values: ON_OFF,
+        first: Some("LARP_DS_SPEAKER"),
+    },
+    Start {
+        key: "speaker_gain",
+        store: Store::Menu,
+        values: &[
+            ("-16", "-16 dB"),
+            ("-12", "-12 dB"),
+            ("-9", "-9 dB"),
+            ("-6", "-6 dB"),
+            ("-4", "-4 dB"),
+            ("-2", "-2 dB"),
+            ("0", "0 dB"),
+            ("2", "+2 dB"),
+            ("4", "+4 dB"),
+        ],
+        first: Some("LARP_SPEAKER_GAIN_DB"),
+    },
     Start { key: "mfg_unlocker", store: Store::Menu, values: OFF_ON, first: Some("LARP_MFG_UNLOCKER") },
     Start {
         key: "fg_backend",
@@ -328,7 +350,11 @@ fn set_live_control(key: &str, value: &str) -> Option<Result<PathBuf, String>> {
 /// The value an option has when the file has none: the first, but for the panels' size, whose
 /// default (100 %) is in the middle so that smaller sizes come before it.
 pub(super) fn default_of(o: &Start) -> usize {
-    if o.key == "panel_scale" { o.values.iter().position(|(v, _)| *v == "100").unwrap_or(0) } else { 0 }
+    match o.key {
+        "panel_scale" => o.values.iter().position(|(v, _)| *v == "100").unwrap_or(0),
+        "speaker_gain" => o.values.iter().position(|(v, _)| *v == "-4").unwrap_or(0),
+        _ => 0,
+    }
 }
 
 /// Whether what goes first (the environment, the command line) fixes the option.
@@ -411,6 +437,26 @@ fn apply_live_start(o: &Start, to: usize, log: bool) {
         }
         if log {
             println!("settings       menu: haptics_gain -> {}", name(o.values[to].1));
+        }
+        return;
+    }
+    if o.key == "ds_speaker" {
+        let now = crate::modules::gameinput::set_dualsense_speaker(value != "0");
+        if log {
+            println!(
+                "settings       menu: ds_speaker -> {}{}",
+                name(o.values[to].1),
+                if now { "" } else { " at the next start" }
+            );
+        }
+        return;
+    }
+    if o.key == "speaker_gain" {
+        if let Ok(db) = value.parse::<f32>() {
+            crate::modules::gameinput::set_dualsense_speaker_gain_db(db);
+        }
+        if log {
+            println!("settings       menu: speaker_gain -> {}", name(o.values[to].1));
         }
         return;
     }

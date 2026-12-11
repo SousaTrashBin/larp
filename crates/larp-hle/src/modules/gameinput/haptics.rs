@@ -13,12 +13,13 @@
 //!
 //! A hook in front of the mixer's per-group output step (`0x144e59960`, run
 //! on the title's mixer thread once per frame for each live group) copies
-//! that group's two channels into a ring; a thread of ours plays the ring on
-//! channels 3 and 4 (the actuators) of the controller's 4-channel USB audio
-//! endpoint, "Speakers (DualSense Wireless Controller)", through WASAPI in
-//! shared mode. Channels 1 and 2 (the pad's speaker) stay silent. When the
-//! group has nothing to play the title skips it, and the endpoint plays
-//! silence.
+//! `PadHaptics` (channels 3 and 4, actuators) and, when `LARP_DS_SPEAKER` is
+//! enabled (default on; `0` disables), the `Pad` mix group (channels 1 and 2,
+//! built-in controller speaker for police radio) into separate rings; a thread
+//! of ours plays both on the controller's 4-channel audio endpoint,
+//! "Speakers (DualSense Wireless Controller)", through WASAPI in shared mode.
+//! When no 4-channel controller endpoint is playing, speaker routing stays off
+//! so police radio plays on the main HDMI output.
 //!
 //! Gain: the title's audio settings give haptics +14 dB on PC with a PS5
 //! controller (`Haptics_PC_With_PS5_Controller_Gain`, our case: Windows
@@ -65,19 +66,31 @@ const RATE: u32 = 48_000;
 const RING: usize = 4096;
 /// Most frames kept waiting for the player (~43 ms).
 const BACKLOG: usize = 2048;
+/// Initial cushion (3 mixer frames, 16 ms) before starting a dry WASAPI stream
+/// so speech and haptics do not underflow between 5.33 ms mixer frames.
+const PREBUFFER_FRAMES: usize = FRAME * 3;
 const DEFAULT_GAIN_DB: f32 = 8.0;
+const DEFAULT_SPEAKER_GAIN_DB: f32 = -4.0;
+/// `10^(-4 / 20)` so the default speaker gain matches `DEFAULT_SPEAKER_GAIN_DB`
+/// even before `apply_asked` runs.
+const DEFAULT_SPEAKER_LINEAR: f32 = 0.630_957_36;
 
 static IMAGE: AtomicUsize = AtomicUsize::new(0);
 static TRAMPOLINE: AtomicUsize = AtomicUsize::new(0);
 static HOOKED: AtomicBool = AtomicBool::new(false);
+static SPEAKER_HOOKED: AtomicBool = AtomicBool::new(false);
+static SPEAKER_ENABLED: AtomicBool = AtomicBool::new(true);
 static PLAYER_STARTED: AtomicBool = AtomicBool::new(false);
+static PLAYER_ACTIVE: AtomicBool = AtomicBool::new(false);
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 static LIVE_DISABLED: AtomicBool = AtomicBool::new(false);
 static STOPPING: AtomicBool = AtomicBool::new(false);
 static LOG: AtomicBool = AtomicBool::new(false);
 static DESCRIBED: AtomicBool = AtomicBool::new(false);
-/// Linear gain, as f32 bits.
+static SPEAKER_DESCRIBED: AtomicBool = AtomicBool::new(false);
+/// Linear gains, as f32 bits.
 static GAIN: AtomicU32 = AtomicU32::new(0);
+static SPEAKER_GAIN: AtomicU32 = AtomicU32::new(DEFAULT_SPEAKER_LINEAR.to_bits());
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum HapticsSetting {
@@ -178,30 +191,84 @@ impl Ring {
 }
 
 static RING_STATE: Mutex<Option<Ring>> = Mutex::new(None);
+static SPEAKER_RING: Mutex<Option<Ring>> = Mutex::new(None);
 
 fn lock() -> std::sync::MutexGuard<'static, Option<Ring>> {
     RING_STATE.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Writes `frames` (stereo, before gain) into `out`, an interleaved buffer of
-/// `channels` channels, on channels 3 and 4; every other channel is zero.
-fn interleave(frames: &[[f32; 2]], gain: f32, channels: usize, out: &mut [f32]) {
+fn speaker_lock() -> std::sync::MutexGuard<'static, Option<Ring>> {
+    SPEAKER_RING.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+#[cfg(windows)]
+fn clear_rings() {
+    if let Some(ring) = lock().as_mut() {
+        ring.clear();
+    }
+    if let Some(ring) = speaker_lock().as_mut() {
+        ring.clear();
+    }
+}
+
+#[cfg(windows)]
+fn sync_speaker_output() {
+    let active = SPEAKER_HOOKED.load(Ordering::Acquire)
+        && SPEAKER_ENABLED.load(Ordering::Acquire)
+        && ACTIVE.load(Ordering::Acquire)
+        && PLAYER_ACTIVE.load(Ordering::Acquire)
+        && !STOPPING.load(Ordering::Acquire);
+    larp_loader::pad_speaker::set_output_active(active);
+}
+
+/// Whether a dry WASAPI stream (`padding == 0`) should hold briefly until
+/// `prebuffer` frames arrive, preventing periodic 5.33 ms underflow clicks
+/// without stalling short bursts indefinitely.
+fn should_wait_prebuffer(
+    padding: u32,
+    available: usize,
+    prebuffer: usize,
+    waited: Option<std::time::Duration>,
+    max_wait: std::time::Duration,
+) -> bool {
+    if padding > 0 || available == 0 || available >= prebuffer {
+        return false;
+    }
+    waited.is_none_or(|d| d < max_wait)
+}
+
+/// Writes `speaker` onto channels 1 and 2 and `haptics` onto channels 3 and 4
+/// of `out`, an interleaved buffer of `channels` channels; every other channel
+/// or frame past either input's length stays zero.
+fn interleave(
+    haptics: &[[f32; 2]],
+    speaker: &[[f32; 2]],
+    haptics_gain: f32,
+    speaker_gain: f32,
+    channels: usize,
+    out: &mut [f32],
+) {
     out.fill(0.0);
     if channels < 4 {
         return;
     }
-    for (frame, o) in frames.iter().zip(out.chunks_exact_mut(channels)) {
-        o[2] = (frame[0] * gain).clamp(-1.0, 1.0);
-        o[3] = (frame[1] * gain).clamp(-1.0, 1.0);
+    for (frame, o) in speaker.iter().zip(out.chunks_exact_mut(channels)) {
+        o[0] = (frame[0] * speaker_gain).clamp(-1.0, 1.0);
+        o[1] = (frame[1] * speaker_gain).clamp(-1.0, 1.0);
+    }
+    for (frame, o) in haptics.iter().zip(out.chunks_exact_mut(channels)) {
+        o[2] = (frame[0] * haptics_gain).clamp(-1.0, 1.0);
+        o[3] = (frame[1] * haptics_gain).clamp(-1.0, 1.0);
     }
 }
 
-fn gain_from_env() -> f32 {
-    let db = std::env::var("LARP_HAPTICS_GAIN_DB")
+fn gain_from_env(name: &str, default_db: f32) -> f32 {
+    let db = std::env::var(name)
         .ok()
         .and_then(|v| v.trim().parse::<f32>().ok())
         .filter(|db| db.is_finite())
-        .unwrap_or(DEFAULT_GAIN_DB);
+        .unwrap_or(default_db)
+        .clamp(-24.0, 24.0);
     10f32.powf(db / 20.0)
 }
 
@@ -232,7 +299,12 @@ unsafe extern "system" fn output_step(group: usize) -> usize {
         // SAFETY: the title's group, on its mixer thread, after the frame's mix and effects.
         unsafe {
             if pad_haptics_group(base) == Some(group) {
-                take(group);
+                take(group, &RING_STATE, &DESCRIBED, "PadHaptics");
+            } else if SPEAKER_HOOKED.load(Ordering::Relaxed)
+                && SPEAKER_ENABLED.load(Ordering::Relaxed)
+                && larp_loader::pad_speaker::group() == Some(group)
+            {
+                take(group, &SPEAKER_RING, &SPEAKER_DESCRIBED, "Pad");
             }
         }
     }
@@ -241,25 +313,31 @@ unsafe extern "system" fn output_step(group: usize) -> usize {
     unsafe { std::mem::transmute::<usize, unsafe extern "system" fn(usize) -> usize>(original)(group) }
 }
 
-/// Copies the group's frame into the ring.
+/// Copies the group's frame into `state`.
 ///
 /// # Safety
-/// `group` is the title's `PadHaptics` group, during its output step.
-unsafe fn take(group: usize) {
+/// `group` is the title's `PadHaptics` or `Pad` group, during its output step.
+unsafe fn take(
+    group: usize,
+    state: &'static Mutex<Option<Ring>>,
+    described: &AtomicBool,
+    name: &'static str,
+) {
     // SAFETY: fields of the title's group; its buffers hold FRAME floats each.
     unsafe {
         let channels = std::ptr::read_volatile((group + GROUP_CHANNELS) as *const u32) as usize;
         let buffers = (group + GROUP_BUFFERS) as *const *const f32;
-        if LOG.load(Ordering::Relaxed) && !DESCRIBED.swap(true, Ordering::Relaxed) {
+        if LOG.load(Ordering::Relaxed) && !described.swap(true, Ordering::Relaxed) {
             tracing::info!(
                 group = format_args!("{group:#x}"),
+                name,
                 channels,
                 output = format_args!(
                     "{:#x}",
                     std::ptr::read_volatile((group + GROUP_OUTPUT) as *const usize)
                 ),
                 sends = std::ptr::read_volatile((group + GROUP_SENDS) as *const u32),
-                "haptics: first PadHaptics frame"
+                "haptics: first submix frame"
             );
         }
         if channels == 0 {
@@ -272,7 +350,7 @@ unsafe fn take(group: usize) {
         }
         let left = std::slice::from_raw_parts(left, FRAME);
         let right = std::slice::from_raw_parts(right, FRAME);
-        if let Some(ring) = lock().as_mut() {
+        if let Some(ring) = state.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
             ring.push(left, right);
         }
     }
@@ -287,13 +365,16 @@ fn start_player() {
         return;
     }
     *lock() = Some(Ring::new(RING));
+    *speaker_lock() = Some(Ring::new(RING));
     ACTIVE.store(true, Ordering::Release);
+    sync_speaker_output();
     if let Err(e) = std::thread::Builder::new()
         .name("larp-haptics".into())
         .spawn(player::run)
     {
         ACTIVE.store(false, Ordering::Release);
         PLAYER_STARTED.store(false, Ordering::Release);
+        sync_speaker_output();
         tracing::warn!(error = %e, "haptics: the player thread did not start");
         return;
     }
@@ -302,8 +383,13 @@ fn start_player() {
             "{:.1}",
             20.0 * f32::from_bits(GAIN.load(Ordering::Relaxed)).log10()
         ),
+        speaker = SPEAKER_HOOKED.load(Ordering::Relaxed),
+        speaker_gain_db = format_args!(
+            "{:.1}",
+            20.0 * f32::from_bits(SPEAKER_GAIN.load(Ordering::Relaxed)).log10()
+        ),
         log = LOG.load(Ordering::Relaxed),
-        "haptics: the PadHaptics submix goes to the DualSense's actuators (LARP_DS_HAPTICS, LARP_HAPTICS_GAIN_DB, LARP_HAPTICS_LOG)"
+        "haptics: the PadHaptics submix goes to the DualSense's actuators (LARP_DS_HAPTICS, LARP_DS_SPEAKER, LARP_HAPTICS_GAIN_DB, LARP_SPEAKER_GAIN_DB, LARP_HAPTICS_LOG)"
     );
 }
 
@@ -362,10 +448,43 @@ pub(super) fn set_gain_db(db: f32) {
     GAIN.store(linear.to_bits(), Ordering::Relaxed);
 }
 
+/// Updates the DualSense built-in speaker gain live in dB (clamped to `-24..=24` dB).
+pub(super) fn set_speaker_gain_db(db: f32) {
+    if !db.is_finite() {
+        return;
+    }
+    let linear = 10f32.powf(db.clamp(-24.0, 24.0) / 20.0);
+    SPEAKER_GAIN.store(linear.to_bits(), Ordering::Relaxed);
+}
+
 /// Whether the PadHaptics mixer hook is installed (so live toggling is available).
 #[cfg(windows)]
 pub(super) fn is_hooked() -> bool {
     HOOKED.load(Ordering::Acquire)
+}
+
+/// Whether the DualSense speaker hooks are installed (so live toggling is available).
+#[cfg(windows)]
+pub(super) fn is_speaker_hooked() -> bool {
+    SPEAKER_HOOKED.load(Ordering::Acquire)
+}
+
+/// Toggles DualSense built-in speaker routing live from the F10 menu.
+/// When turned off, police radio immediately returns to the main audio output
+/// (HDMI) while actuator haptics stays active.
+#[cfg(windows)]
+pub(super) fn set_speaker_live(on: bool) -> bool {
+    if !SPEAKER_HOOKED.load(Ordering::Acquire) || STOPPING.load(Ordering::Acquire) {
+        return false;
+    }
+    SPEAKER_ENABLED.store(on, Ordering::Release);
+    sync_speaker_output();
+    if !on
+        && let Some(ring) = speaker_lock().as_mut()
+    {
+        ring.clear();
+    }
+    true
 }
 
 /// Applies a live USB PadHaptics mode (`"0"`, `"1"`, or `"auto"`) from the F10
@@ -380,14 +499,14 @@ pub(super) fn set_live_mode(mode: &str) -> bool {
         HapticsSetting::Off => {
             LIVE_DISABLED.store(true, Ordering::Release);
             ACTIVE.store(false, Ordering::Release);
-            if let Some(ring) = lock().as_mut() {
-                ring.clear();
-            }
+            sync_speaker_output();
+            clear_rings();
         }
         HapticsSetting::ForceOn => {
             LIVE_DISABLED.store(false, Ordering::Release);
             if PLAYER_STARTED.load(Ordering::Acquire) {
                 ACTIVE.store(true, Ordering::Release);
+                sync_speaker_output();
             } else {
                 start_player();
             }
@@ -397,14 +516,14 @@ pub(super) fn set_live_mode(mode: &str) -> bool {
             if super::playstation::present() {
                 if PLAYER_STARTED.load(Ordering::Acquire) {
                     ACTIVE.store(true, Ordering::Release);
+                    sync_speaker_output();
                 } else {
                     start_player();
                 }
             } else {
                 ACTIVE.store(false, Ordering::Release);
-                if let Some(ring) = lock().as_mut() {
-                    ring.clear();
-                }
+                sync_speaker_output();
+                clear_rings();
             }
         }
     }
@@ -417,9 +536,8 @@ pub(super) fn set_live_mode(mode: &str) -> bool {
 pub(super) fn stop() {
     STOPPING.store(true, Ordering::Release);
     ACTIVE.store(false, Ordering::Release);
-    if let Some(ring) = lock().as_mut() {
-        ring.clear();
-    }
+    sync_speaker_output();
+    clear_rings();
     wake_player();
 }
 
@@ -499,7 +617,14 @@ pub(super) unsafe fn apply_asked(base: usize, size: usize) {
             back.len(),
         );
     }
-    GAIN.store(gain_from_env().to_bits(), Ordering::Relaxed);
+    GAIN.store(
+        gain_from_env("LARP_HAPTICS_GAIN_DB", DEFAULT_GAIN_DB).to_bits(),
+        Ordering::Relaxed,
+    );
+    SPEAKER_GAIN.store(
+        gain_from_env("LARP_SPEAKER_GAIN_DB", DEFAULT_SPEAKER_GAIN_DB).to_bits(),
+        Ordering::Relaxed,
+    );
     TRAMPOLINE.store(trampoline as usize, Ordering::Relaxed);
     IMAGE.store(base, Ordering::Relaxed);
     let mut patch = [0x90u8; OUTPUT_PROLOGUE.len()];
@@ -523,6 +648,21 @@ pub(super) unsafe fn apply_asked(base: usize, size: usize) {
         VirtualProtect(at as *const _, patch.len(), old, &mut old);
     }
     HOOKED.store(true, Ordering::Release);
+    let speaker_setting =
+        parse_haptics_setting(std::env::var("LARP_DS_SPEAKER").ok().as_deref());
+    let speaker_on = speaker_setting != HapticsSetting::Off;
+    SPEAKER_ENABLED.store(speaker_on, Ordering::Release);
+    // Always place the speaker hooks while haptics is hooked so F10 can toggle
+    // the speaker on and off live without a restart; while off, route 6 falls
+    // back to the main audio output (HDMI).
+    // SAFETY: `base` is the mapped title image (`size` bytes) and nothing runs yet.
+    let installed = unsafe { larp_loader::pad_speaker::install(base, size) };
+    SPEAKER_HOOKED.store(installed, Ordering::Release);
+    if installed && !speaker_on {
+        tracing::info!(
+            "DualSense speaker: hooks ready in standby (LARP_DS_SPEAKER=0; police radio stays on main output until enabled in F10)"
+        );
+    }
     if setting == HapticsSetting::ForceOn || super::playstation::present() {
         start_player();
     } else {
@@ -535,7 +675,11 @@ pub(super) unsafe fn apply_asked(base: usize, size: usize) {
 /// Plays the ring on the controller's audio endpoint.
 #[cfg(windows)]
 mod player {
-    use super::{BACKLOG, GAIN, LOG, RATE, STOPPING, interleave, lock};
+    use super::{
+        BACKLOG, GAIN, LOG, PLAYER_ACTIVE, PREBUFFER_FRAMES, RATE, SPEAKER_ENABLED, SPEAKER_GAIN,
+        SPEAKER_HOOKED, STOPPING, clear_rings, interleave, lock, should_wait_prebuffer,
+        speaker_lock, sync_speaker_output,
+    };
     use std::sync::atomic::Ordering;
     use std::time::{Duration, Instant};
 
@@ -565,6 +709,28 @@ mod player {
     const EXTENSIBLE_TAG: u16 = 0xfffe;
     /// `KSDATAFORMAT_SUBTYPE_IEEE_FLOAT`.
     const FLOAT_SUBTYPE: GUID = GUID::from_u128(0x00000003_0000_0010_8000_00aa00389b71);
+    /// Max time a dry WASAPI stream holds a short burst waiting for prebuffer.
+    const PREBUFFER_MAX_WAIT: Duration = Duration::from_millis(16);
+
+    /// Keeps `PLAYER_ACTIVE` (and DualSense speaker routing) enabled only
+    /// while a started WASAPI playback loop is live; any return or error drops
+    /// it so police radio falls back to HDMI immediately.
+    struct SpeakerOutputGuard;
+
+    impl SpeakerOutputGuard {
+        fn enter() -> Self {
+            PLAYER_ACTIVE.store(true, Ordering::Release);
+            sync_speaker_output();
+            Self
+        }
+    }
+
+    impl Drop for SpeakerOutputGuard {
+        fn drop(&mut self) {
+            PLAYER_ACTIVE.store(false, Ordering::Release);
+            sync_speaker_output();
+        }
+    }
 
     pub fn run() {
         // SAFETY: COM on this thread of ours.
@@ -595,9 +761,7 @@ mod player {
                 Ok(None) => {}
                 Err(e) => tracing::warn!(error = %e, "haptics: could not list audio endpoints"),
             }
-            if let Some(ring) = lock().as_mut() {
-                ring.clear();
-            }
+            clear_rings();
             if STOPPING.load(Ordering::Acquire) {
                 break;
             }
@@ -722,18 +886,25 @@ mod player {
             let size = client.GetBufferSize()?;
             let render: IAudioRenderClient = client.GetService()?;
             client.Start()?;
+            let _speaker_guard = SpeakerOutputGuard::enter();
+            let speaker_enabled =
+                SPEAKER_HOOKED.load(Ordering::Acquire) && SPEAKER_ENABLED.load(Ordering::Acquire);
             tracing::info!(
                 name,
                 channels,
                 rate,
                 bits,
                 buffer = size,
-                "haptics: playing on the controller's channels 3 and 4"
+                speaker = speaker_enabled,
+                "haptics: playing on the controller's channels 3 and 4 (speaker on channels 1 and 2 when enabled)"
             );
             let target = TARGET_FRAMES.min(size);
-            let mut frames = vec![[0f32; 2]; size as usize];
+            let prebuffer = PREBUFFER_FRAMES.min(target as usize);
+            let mut haptic_frames = vec![[0f32; 2]; size as usize];
+            let mut speaker_frames = vec![[0f32; 2]; size as usize];
             let mut mixed = vec![0f32; size as usize * channels];
             let mut logged = Instant::now();
+            let mut prime_since: Option<Instant> = None;
             let (mut played, mut starved) = (0u64, 0u64);
             while !STOPPING.load(Ordering::Acquire) {
                 std::thread::sleep(Duration::from_millis(3));
@@ -745,28 +916,72 @@ mod player {
                     continue;
                 }
                 let want = (target - padding) as usize;
-                let (got, stats) = {
-                    let mut guard = lock();
-                    let Some(ring) = guard.as_mut() else {
+                let log_due = LOG.load(Ordering::Relaxed) && logged.elapsed() >= Duration::from_secs(5);
+                let (got_h, got_s, h_stats, s_stats) = {
+                    // Always acquire `RING_STATE` before `SPEAKER_RING`.
+                    let mut h_guard = lock();
+                    let Some(h_ring) = h_guard.as_mut() else {
                         return Ok(());
                     };
-                    ring.trim(BACKLOG);
-                    let got = ring.pop_into(&mut frames[..want]);
-                    let stats = (ring.frames, ring.dropped, ring.peak);
-                    if LOG.load(Ordering::Relaxed) && logged.elapsed() >= Duration::from_secs(5) {
-                        ring.frames = 0;
-                        ring.dropped = 0;
-                        ring.peak = 0.0;
+                    let mut s_guard = speaker_lock();
+                    let Some(s_ring) = s_guard.as_mut() else {
+                        return Ok(());
+                    };
+                    let avail = h_ring.len.max(s_ring.len);
+                    let wait = if avail == 0 {
+                        prime_since = None;
+                        false
+                    } else if should_wait_prebuffer(
+                        padding,
+                        avail,
+                        prebuffer,
+                        prime_since.map(|t| t.elapsed()),
+                        PREBUFFER_MAX_WAIT,
+                    ) {
+                        prime_since.get_or_insert_with(Instant::now);
+                        true
+                    } else {
+                        prime_since = None;
+                        false
+                    };
+                    let (got_h, got_s) = if wait {
+                        (0, 0)
+                    } else {
+                        h_ring.trim(BACKLOG);
+                        s_ring.trim(BACKLOG);
+                        (
+                            h_ring.pop_into(&mut haptic_frames[..want]),
+                            s_ring.pop_into(&mut speaker_frames[..want]),
+                        )
+                    };
+                    let h_stats = (h_ring.frames, h_ring.dropped, h_ring.peak);
+                    let s_stats = (s_ring.frames, s_ring.dropped, s_ring.peak);
+                    if log_due {
+                        h_ring.frames = 0;
+                        h_ring.dropped = 0;
+                        h_ring.peak = 0.0;
+                        s_ring.frames = 0;
+                        s_ring.dropped = 0;
+                        s_ring.peak = 0.0;
                     }
-                    (got, stats)
+                    (got_h, got_s, h_stats, s_stats)
                 };
+                let got = got_h.max(got_s);
                 // Nothing to play: let the endpoint run dry (it plays silence)
-                // rather than add latency ahead of the next haptic sound.
+                // rather than add latency ahead of the next sound.
                 if got > 0 {
                     let data = render.GetBuffer(got as u32)?;
-                    let gain = f32::from_bits(GAIN.load(Ordering::Relaxed));
+                    let h_gain = f32::from_bits(GAIN.load(Ordering::Relaxed));
+                    let s_gain = f32::from_bits(SPEAKER_GAIN.load(Ordering::Relaxed));
                     let out = &mut mixed[..got * channels];
-                    interleave(&frames[..got], gain, channels, out);
+                    interleave(
+                        &haptic_frames[..got_h],
+                        &speaker_frames[..got_s],
+                        h_gain,
+                        s_gain,
+                        channels,
+                        out,
+                    );
                     if float {
                         std::ptr::copy_nonoverlapping(out.as_ptr(), data.cast::<f32>(), out.len());
                     } else {
@@ -780,12 +995,15 @@ mod player {
                 } else if padding == 0 {
                     starved += 1;
                 }
-                if LOG.load(Ordering::Relaxed) && logged.elapsed() >= Duration::from_secs(5) {
+                if log_due {
                     let secs = logged.elapsed().as_secs_f32();
                     tracing::info!(
-                        mixer_frames_per_s = stats.0 as f32 / secs,
-                        dropped = stats.1,
-                        peak_db = 20.0 * stats.2.max(1e-9).log10(),
+                        mixer_frames_per_s = h_stats.0 as f32 / secs,
+                        dropped = h_stats.1,
+                        peak_db = 20.0 * h_stats.2.max(1e-9).log10(),
+                        speaker_frames_per_s = s_stats.0 as f32 / secs,
+                        speaker_dropped = s_stats.1,
+                        speaker_peak_db = 20.0 * s_stats.2.max(1e-9).log10(),
                         played_per_s = played as f32 / secs,
                         starved,
                         "haptics: levels"
@@ -842,14 +1060,67 @@ mod tests {
     }
 
     #[test]
-    fn interleaves_on_channels_3_and_4() {
+    fn interleaves_speaker_on_1_2_and_haptics_on_3_4() {
         let mut out = [9.0f32; 8];
-        interleave(&[[0.1, -0.2], [0.5, 0.9]], 2.0, 4, &mut out);
-        assert_eq!(out, [0.0, 0.0, 0.2, -0.4, 0.0, 0.0, 1.0, 1.0]);
+        interleave(
+            &[[0.1, -0.2], [0.5, 0.9]],
+            &[[0.25, 0.25], [-0.8, 0.8]],
+            2.0,
+            2.0,
+            4,
+            &mut out,
+        );
+        assert_eq!(out, [0.5, 0.5, 0.2, -0.4, -1.0, 1.0, 1.0, 1.0]);
+
+        // Speaker-only frames when haptics is empty.
+        let mut out = [9.0f32; 8];
+        interleave(&[], &[[0.3, 0.3], [-0.4, -0.4]], 2.0, 1.0, 4, &mut out);
+        assert_eq!(out, [0.3, 0.3, 0.0, 0.0, -0.4, -0.4, 0.0, 0.0]);
+
+        // Unequal lengths zero the shorter stream's tail.
+        let mut out = [9.0f32; 8];
+        interleave(&[[0.25, -0.25]], &[[0.5, 0.5], [0.1, 0.1]], 2.0, 1.0, 4, &mut out);
+        assert_eq!(out, [0.5, 0.5, 0.5, -0.5, 0.1, 0.1, 0.0, 0.0]);
+
         // Fewer than 4 channels: nothing is played.
         let mut out = [9.0f32; 4];
-        interleave(&[[0.1, 0.2], [0.3, 0.4]], 1.0, 2, &mut out);
+        interleave(&[[0.1, 0.2]], &[[0.3, 0.4]], 1.0, 1.0, 2, &mut out);
         assert_eq!(out, [0.0; 4]);
+    }
+
+    #[test]
+    fn prebuffer_waits_only_while_dry_and_under_threshold() {
+        use std::time::Duration;
+        let max_wait = Duration::from_millis(16);
+        // Dry stream with 1 mixer frame waits until cushion builds.
+        assert!(should_wait_prebuffer(0, FRAME, PREBUFFER_FRAMES, None, max_wait));
+        assert!(should_wait_prebuffer(
+            0,
+            FRAME * 2,
+            PREBUFFER_FRAMES,
+            Some(Duration::from_millis(10)),
+            max_wait
+        ));
+        // Once cushion is met, flush immediately.
+        assert!(!should_wait_prebuffer(
+            0,
+            PREBUFFER_FRAMES,
+            PREBUFFER_FRAMES,
+            Some(Duration::from_millis(5)),
+            max_wait
+        ));
+        // Short burst flushes once max_wait expires.
+        assert!(!should_wait_prebuffer(
+            0,
+            FRAME,
+            PREBUFFER_FRAMES,
+            Some(max_wait),
+            max_wait
+        ));
+        // Already-playing stream never waits.
+        assert!(!should_wait_prebuffer(128, FRAME, PREBUFFER_FRAMES, None, max_wait));
+        // Empty rings do not wait.
+        assert!(!should_wait_prebuffer(0, 0, PREBUFFER_FRAMES, None, max_wait));
     }
 
     #[cfg(windows)]
@@ -942,5 +1213,22 @@ mod tests {
         set_gain_db(f32::NAN);
         set_gain_db(f32::INFINITY);
         assert!((f32::from_bits(GAIN.load(Ordering::Relaxed)) - min_scale).abs() < 1e-5);
+    }
+
+    #[test]
+    fn live_speaker_gain_updates_linear_scale_and_clamps() {
+        set_speaker_gain_db(-4.0);
+        let default_scale = 10f32.powf(-4.0 / 20.0);
+        assert!((f32::from_bits(SPEAKER_GAIN.load(Ordering::Relaxed)) - default_scale).abs() < 1e-5);
+        assert!((DEFAULT_SPEAKER_LINEAR - default_scale).abs() < 1e-5);
+        set_speaker_gain_db(-12.0);
+        let quiet = 10f32.powf(-12.0 / 20.0);
+        assert!((f32::from_bits(SPEAKER_GAIN.load(Ordering::Relaxed)) - quiet).abs() < 1e-5);
+        set_speaker_gain_db(100.0);
+        let max_scale = 10f32.powf(24.0 / 20.0);
+        assert!((f32::from_bits(SPEAKER_GAIN.load(Ordering::Relaxed)) - max_scale).abs() < 1e-4);
+        set_speaker_gain_db(f32::NAN);
+        assert!((f32::from_bits(SPEAKER_GAIN.load(Ordering::Relaxed)) - max_scale).abs() < 1e-4);
+        set_speaker_gain_db(DEFAULT_SPEAKER_GAIN_DB);
     }
 }

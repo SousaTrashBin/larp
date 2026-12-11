@@ -109,7 +109,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
                 &["first_person", "first_person_fov", "first_person_vehicle_fov", "fov_third_on_foot", "fov_third_vehicle", "+vehicle_auto_center"],
             ),
             ("look.section.vehicle", &["*keyboard_driving"]),
-            ("look.section.pad", &["+controls", "+prompts", "+ds_triggers", "+ds_trigger_strength", "+ds_lightbar", "+ds_haptics", "+haptics_gain"]),
+            ("look.section.pad", &["+controls", "+prompts", "+ds_triggers", "+ds_trigger_strength", "+ds_lightbar", "+ds_haptics", "+haptics_gain", "+ds_speaker", "+speaker_gain"]),
         ],
     ),
     (
@@ -1026,8 +1026,10 @@ fn view(s: &State) -> View {
                     | "ds_trigger_strength"
                     | "ds_lightbar"
                     | "haptics_gain"
+                    | "speaker_gain"
             ) || o.key.starts_with("panel_")
                 || (o.key == "ds_haptics" && crate::modules::gameinput::dualsense_haptics_live())
+                || (o.key == "ds_speaker" && crate::modules::gameinput::dualsense_speaker_live())
             {
                 Vec::new()
             } else {
