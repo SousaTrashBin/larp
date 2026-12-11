@@ -1895,8 +1895,9 @@ mod host {
                         self.packets.gone(s);
                     }
                 }
-                self.resolved = super::playstation::slots(
+                self.resolved = super::playstation::slots_with_probe(
                     super::playstation::mode(),
+                    super::playstation::proton_sony_auto_xinput(),
                     xinput,
                     &mut self.ps_assigned,
                     || {

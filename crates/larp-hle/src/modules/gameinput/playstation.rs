@@ -1257,18 +1257,64 @@ pub(super) fn in_path(path: &str) -> Option<Sony> {
     Sony::of(vendor, product)
 }
 
+/// Whether GE-Proton's automatic Sony XInput fallback (`PROTON_SONY_AUTO_XINPUT=1`)
+/// is active without Steam Input emulation. Under that fallback, `xinput1_4.dll`
+/// exposes a DualSense/DS4 on XInput until this process opens native Sony HID
+/// (`hidclass.sys` then signals native takeover and XInput withdraws).
+fn parse_proton_sony_auto_xinput(
+    auto_xinput: Option<&str>,
+    emulate_steaminput: Option<&str>,
+) -> bool {
+    auto_xinput.is_some_and(|v| v.trim() == "1")
+        && !emulate_steaminput
+            .is_some_and(|v| matches!(v.trim().parse::<i32>(), Ok(n) if n != 0))
+}
+
+#[cfg(windows)]
+pub(super) fn proton_sony_auto_xinput() -> bool {
+    static ACTIVE: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+        parse_proton_sony_auto_xinput(
+            std::env::var("PROTON_SONY_AUTO_XINPUT").ok().as_deref(),
+            std::env::var("PROTON_EMULATE_STEAMINPUT").ok().as_deref(),
+        )
+    });
+    *ACTIVE
+}
+
 /// XInput does not identify the corresponding physical HID device. Prefer
 /// it in automatic mode. If both sources are requested, retain the slot of
 /// every connected HID pad unless that slot has been claimed by XInput.
-// Wired into `gameinput`'s `Host::pad` (Windows), which hands it the HID pads.
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg(test)]
 pub(super) fn slots(
     mode: Mode,
+    xinput: [Option<PadState>; super::PADS],
+    assigned: &mut [Option<u64>; super::PADS],
+    hid: impl FnOnce() -> Vec<(u64, PadState)>,
+) -> [Option<PadState>; super::PADS] {
+    slots_with_probe(mode, false, xinput, assigned, hid)
+}
+
+/// Like [`slots`], but when `probe_hid_when_xinput` is true (GE-Proton's
+/// `PROTON_SONY_AUTO_XINPUT=1`), still polls `hid` in `Mode::Auto` while
+/// XInput is occupied so native Sony HID can open and trigger Proton's XInput
+/// fallback withdrawal without double-assigning slots during handoff.
+// Wired into `gameinput`'s `Host::pad` (Windows), which hands it the HID pads.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(super) fn slots_with_probe(
+    mode: Mode,
+    probe_hid_when_xinput: bool,
     mut xinput: [Option<PadState>; super::PADS],
     assigned: &mut [Option<u64>; super::PADS],
     hid: impl FnOnce() -> Vec<(u64, PadState)>,
 ) -> [Option<PadState>; super::PADS] {
-    if mode == Mode::Off || mode == Mode::Auto && xinput.iter().any(Option::is_some) {
+    if mode == Mode::Off {
+        assigned.fill(None);
+        return xinput;
+    }
+    if mode == Mode::Auto && xinput.iter().any(Option::is_some) {
+        if probe_hid_when_xinput {
+            let _ = hid();
+        }
         assigned.fill(None);
         return xinput;
     }
@@ -2269,6 +2315,56 @@ mod tests {
         assert_eq!(
             slots(Mode::Auto, none, &mut assigned, || vec![(2, physical)])[0],
             Some(physical)
+        );
+    }
+
+    #[test]
+    fn proton_sony_auto_xinput_env_parser_matches_xinput_dll_gate() {
+        assert!(parse_proton_sony_auto_xinput(Some("1"), None));
+        assert!(parse_proton_sony_auto_xinput(Some(" 1 "), Some("0")));
+        assert!(!parse_proton_sony_auto_xinput(Some("1"), Some("1")));
+        assert!(!parse_proton_sony_auto_xinput(Some("0"), None));
+        assert!(!parse_proton_sony_auto_xinput(None, None));
+    }
+
+    #[test]
+    fn proton_sony_auto_xinput_probes_hid_without_double_assigning_until_xinput_withdraws() {
+        let physical = PadState {
+            buttons: A,
+            ..PadState::default()
+        };
+        let fallback = PadState {
+            buttons: Y,
+            ..PadState::default()
+        };
+        let mut assigned = [None; super::super::PADS];
+        let xinput = [Some(fallback), None, None, None];
+        let none = [None; super::super::PADS];
+
+        // While Proton's automatic Sony XInput fallback still holds slot 0,
+        // probing starts/polls native HID to trigger takeover without double-assigning.
+        let mut probed = false;
+        let resolved = slots_with_probe(Mode::Auto, true, xinput, &mut assigned, || {
+            probed = true;
+            vec![(1, physical)]
+        });
+        assert!(probed);
+        assert_eq!(resolved, xinput);
+        assert_eq!(assigned, [None; super::super::PADS]);
+
+        // Once Proton withdraws the fallback XInput slot, native HID claims slot 0 cleanly.
+        let resolved = slots_with_probe(Mode::Auto, true, none, &mut assigned, || {
+            vec![(1, physical)]
+        });
+        assert_eq!(resolved[0], Some(physical));
+        assert_eq!(assigned[0], Some(1));
+
+        // Explicit LARP_DUALSENSE=0 never probes HID even under PROTON_SONY_AUTO_XINPUT=1.
+        assert_eq!(
+            slots_with_probe(Mode::Off, true, xinput, &mut assigned, || {
+                panic!("HID disabled")
+            }),
+            xinput
         );
     }
 
