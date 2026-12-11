@@ -168,9 +168,8 @@ $env:LARP_RDNA_FLOAT = '0xf'       # 2026-12-10 bench: +1%, no visible change. T
 $env:LARP_ASYNC_COMPUTE = '0'       # 2026-12-10 bench: async compute off, +7-9% fps on RX 9070 XT (the only clear win of the switch sweep)
 $env:LARP_SHARPENING = '0.4'        # 2026-12-10 bench: FSR's own sharpening (was off), +5-7% measured detail, no fps cost. Locks F10's sharpening row; 0..1
 # AMD FSR Ray Regeneration on the reflections (RX 9000 / RDNA 4, bin\fsr\amd_fidelityfx_denoiser_dx12.dll),
-# in place of the game's spatial filter. 'auto' detects RDNA 4 natively via AGS (with adapter-name fallback).
-# Test build: SPLIT=1 keeps the game's own result on the left half of the screen.
-$env:LARP_FSR_RR = 'auto'           # AMD FSR Ray Regeneration on RDNA 4; comment out or set '0' to disable
+# in place of the game's spatial filter. Off by default; set 'auto' or '1' to enable on RDNA 4.
+$env:LARP_FSR_RR = '0'              # opt-in AMD FSR Ray Regeneration on RDNA 4 ('auto' or '1' to enable)
 # $env:LARP_FSR_RR_SPLIT = '1'      # A/B split: left half = game's own reflections, right half = AMD RR
 # $env:LARP_FSR_RR_VIEW = 'noisy'   # the raw input instead (to check what goes in); 'weight' = the blend mask
 # Standard AMD RR defaults (stability bias 1.0, radiance clip std k 50, upsharp 0).
