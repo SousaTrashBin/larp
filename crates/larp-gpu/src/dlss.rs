@@ -1859,6 +1859,8 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             EVALUATED.fetch_add(1, Relaxed);
             RESETS.fetch_add(u64::from(reset), Relaxed);
             code = FFX_OK;
+            crate::fsrrr::note_vectors(scale, render, title_vectors as usize);
+            crate::fsrrr::note_dispatch_jitter(jitter);
             crate::sharpen::record(list, state, out, ctx.flags & FFX_HDR != 0);
             // The frame's depth, motion vectors and camera, for the frame
             // generated at its present.

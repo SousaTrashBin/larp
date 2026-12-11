@@ -608,6 +608,7 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
         }
         EVALUATED.fetch_add(1, Relaxed);
         crate::fsrrr::note_vectors(title.vectors_scale, title.render, named[2] as usize);
+        crate::fsrrr::note_dispatch_jitter(title.jitter);
         code = ffx::OK;
         // The frame's depth, motion vectors and camera, for the frame
         // generated at its present.

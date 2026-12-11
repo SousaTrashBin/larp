@@ -168,26 +168,18 @@ $env:LARP_SHARPENING = '0.4'        # 2026-12-10 bench: FSR's own sharpening (wa
 # AMD FSR Ray Regeneration on the reflections (RX 9000, bin\fsr\amd_fidelityfx_denoiser_dx12.dll), in place
 # of the game's spatial filter. Test build: SPLIT=1 keeps the game's own result on the left half of the screen.
 if ($rdna4) {
-    # $env:LARP_FSR_RR = '1'          # off for normal play (GPU-bound at ~40 fps in dense areas); uncomment both to test again
-    # $env:LARP_FSR_RR_SPLIT = '1'
+    $env:LARP_FSR_RR = '1'          # AMD FSR Ray Regeneration (whole screen); comment out to disable
+    # $env:LARP_FSR_RR_SPLIT = '1'  # A/B split: left half = game's own reflections, right half = AMD RR
     # $env:LARP_FSR_RR_VIEW = 'noisy'   # the raw input instead (to check what goes in); 'weight' = the blend mask
-    # Sharpness: half AMD's default kernel relaxation and stability bias, roughness x0.75 for the denoiser.
-    $env:LARP_FSR_RR_SHARP = '1'
-    # Test: the game's reflection hit distance read as centimetres (1 = as stored). Reflections that lag
-    # behind in motion point at a wrong distance.
-    # Hit distance: the game's own (X channel, read from its shaders: distance along the ray, -1 = miss). 'y' = the old source (it is the ray's pdf, not a distance)
-    # $env:LARP_FSR_RR_HIT = 'y'
-    # $env:LARP_FSR_RR_SUBPIXEL = '0'        # 1 (default): guide inputs at the full-size pixel each ray was traced from (the game's ray word); 0 = 2x2 top left, as before
-    # Only with HIT = 'y':
-    # $env:LARP_FSR_RR_HIT_SCALE = '0.01'
-    # $env:LARP_FSR_RR_INF_HIT = 'depth'
-    # Finer control (each wins over SHARP; the log line 'FSR Ray Regeneration: settings' shows the defaults):
-    $env:LARP_FSR_RR_ROUGH_SCALE = '0.5'     # 0.1..1: lower = narrower filter on glossy paint and glass (SHARP alone: 0.75)
-    # $env:LARP_FSR_RR_UPSCALE = 'bilinear'  # the half-size result to full size: 'cubic' (default, edge-aware Catmull-Rom) or 'bilinear' (before)
-    # $env:LARP_FSR_RR_UPSHARP = '0.35'      # 0..1 after the upscale, limited to the local range (SHARP alone: 0.35; 0 = off)
-    # $env:LARP_FSR_RR_KERNEL = '0.5'        # Gaussian kernel relaxation (lower = sharper, noisier)
-    $env:LARP_FSR_RR_STABILITY = '0.5'       # 0..1 RR history in motion: 0 = no trailing but blurry while moving, 1 (default) = sharp but lags; 0.5 = between
-    $env:LARP_FSR_RR_BYPASS_TR = '1'          # 1 (default): RR's result written past the game's reflection temporal pass (no 3x3 blur, no 25% history floor); 0 = the game's pass as before
+    # Standard AMD RR defaults (stability bias 1.0, radiance clip std k 50, upsharp 0).
+    # $env:LARP_FSR_RR_SHARP = '1'
+    # $env:LARP_FSR_RR_ROUGH_SCALE = '0.5'
+    # $env:LARP_FSR_RR_STABILITY = '0.5'
+    # $env:LARP_FSR_RR_CLIP_K = '20'
+    # $env:LARP_FSR_RR_UPSHARP = '0.15'
+    # $env:LARP_FSR_RR_SUBPIXEL = '0'        # 1 (default): guide inputs at the full-size pixel each ray was traced from (the game's ray word); 0 = 2x2 top left
+    # $env:LARP_FSR_RR_UPSCALE = 'bilinear'  # the half-size result to full size: 'cubic' (default, edge-aware Catmull-Rom) or 'bilinear'
+    $env:LARP_FSR_RR_BYPASS_TR = '1'         # 1 (default): fused LDS upsample + bypass past the game's reflection temporal pass; 0 = game's pass as before
     if ($RrStability) { $env:LARP_FSR_RR_STABILITY = $RrStability }   # -RrStability 0 (series-x-rr-stability0.cmd): this run only
 }
 if ($Ports) {

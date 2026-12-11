@@ -7482,12 +7482,17 @@ impl State {
             if let Some(depth) = self.table_texture(true, 1, 6) {
                 crate::fsrrr::note_depth(depth);
             }
+        } else if hash == crate::fsrrr::SPATIAL_STD {
+            if let Some(spec_guide) = self.table_texture(true, 1, 6) {
+                crate::fsrrr::note_spec_guide(spec_guide);
+            }
         } else if hash == crate::fsrrr::SPATIAL {
             let t = |slot: u8, entry: u32| self.table_texture(true, slot, entry).unwrap_or(0);
             let inputs = crate::fsrrr::Inputs {
                 noisy: t(1, 8),
                 hit: t(1, 2),
                 rays: t(1, 4),
+                stencil: t(1, 5),
                 hit_surface: t(1, 7),
                 output: t(1, 9),
                 normals: t(0, 115),
@@ -7503,6 +7508,8 @@ impl State {
             let word = |entry: u32, offset: u32| self.table_word(true, 0, entry, offset);
             let temporal = crate::fsrrr::Temporal {
                 input: t(1, 13),
+                stencil: t(1, 7),
+                spec_guide: t(1, 11),
                 float_out: t(1, 16),
                 packed_out: t(1, 18),
                 packed: word(129, 0x2A0),
