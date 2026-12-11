@@ -5966,13 +5966,95 @@ impl<'a> Lower<'a> {
     /// toward zero; NVIDIA's, AMD's and WARP's do). f32 denormals read as zero (they round
     /// to a zero either way); an overflow is infinity to nearest, the largest half toward
     /// zero; a NaN keeps the top of its payload, quieted (as RDNA2 converts).
+    ///
+    /// `LARP_F16_NATIVE`:
+    /// - `1` (or `short`): shorter bit-exact integer rounding (`f16_short`).
+    /// - `hw-rne` (or `rne`): native SM 6.2 `fptrunc` + exact RNE fixup on hosts with
+    ///   native 16-bit ops (from Jaxe's `OPT_NATIVE_F16 | OPT_F16_RNE`); falls back to
+    ///   `f16_short` when `rtz` or without native 16-bit support.
+    /// - `hw` (or `fast`): direct native SM 6.2 `fptrunc` (from Jaxe's `OPT_NATIVE_F16`;
+    ///   may round toward zero on AMD/NVIDIA); falls back to `f16_short` when `rtz` or
+    ///   without native 16-bit support.
     fn f16_bits(&mut self, f: V, rtz: bool) -> V {
-        static SHORT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if *SHORT.get_or_init(|| std::env::var_os("LARP_F16_NATIVE").is_some_and(|v| v == "1")) {
-            self.f16_short(f, rtz)
-        } else {
-            self.f16_bits_emulated(f, rtz)
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum Mode {
+            Emulated,
+            Short,
+            HwRne,
+            Hw,
         }
+        static MODE: std::sync::OnceLock<Mode> = std::sync::OnceLock::new();
+        let mode = *MODE.get_or_init(|| {
+            match std::env::var("LARP_F16_NATIVE")
+                .ok()
+                .as_deref()
+                .map(|s| s.trim().to_ascii_lowercase())
+                .as_deref()
+            {
+                Some("1" | "short") => Mode::Short,
+                Some("hw-rne" | "rne") => Mode::HwRne,
+                Some("hw" | "fast") => Mode::Hw,
+                _ => Mode::Emulated,
+            }
+        });
+        match mode {
+            Mode::HwRne if !rtz && host_native16() => self.f16_hw_rne(f),
+            Mode::Hw if !rtz && host_native16() => self.f16_hw(f),
+            Mode::Short | Mode::HwRne | Mode::Hw => self.f16_short(f, rtz),
+            Mode::Emulated => self.f16_bits_emulated(f, rtz),
+        }
+    }
+
+    /// Native SM 6.2 `fptrunc` to `half` corrected to round-to-nearest-even on every host
+    /// (ported from Jaxe's `OPT_NATIVE_F16 | OPT_F16_RNE`, GPL-3.0-or-later).
+    fn f16_hw_rne(&mut self, f: V) -> V {
+        let c = self.cur;
+        let (half, i16t, i32t, f32t) = (self.s.m.half(), self.s.m.int(16), self.s.t.i32, self.s.t.f32);
+        self.s.flags |= flags::NATIVE_16BIT;
+        let x = self.as_int(f);
+        let k = |l: &mut Self, v: u32| l.s.m.i32(v);
+        let (k16, m_abs, m_sign) = (k(self, 16), k(self, 0x7FFF_FFFF), k(self, 0x8000));
+        let t = self.s.m.bin(c, Bin::LShr, x, k16);
+        let sign = self.s.m.bin(c, Bin::And, t, m_sign);
+        let a_bits = self.s.m.bin(c, Bin::And, x, m_abs);
+        let a = self.as_float(a_bits);
+        let h = self.s.m.cast(c, Cast::FpTrunc, a, half);
+        let hb = self.s.m.cast(c, Cast::Bitcast, h, i16t);
+        let hz = self.s.m.cast(c, Cast::ZExt, hb, i32t);
+        let back = self.s.m.cast(c, Cast::FpExt, h, f32t);
+        let one = k(self, 1);
+        let h1 = self.s.m.bin(c, Bin::Add, hz, one);
+        let h1b = self.s.m.cast(c, Cast::Trunc, h1, i16t);
+        let h1h = self.s.m.cast(c, Cast::Bitcast, h1b, half);
+        let next = self.s.m.cast(c, Cast::FpExt, h1h, f32t);
+        let top = k(self, 0x7BFF);
+        let at_top = self.s.m.cmp(c, pred::EQ, hz, top);
+        let k65536 = self.s.m.f32(0x4780_0000);
+        let next = self.s.m.select(c, at_top, k65536, next);
+        let rest = self.s.m.bin(c, Bin::Sub, a, back);
+        let gap = self.s.m.bin(c, Bin::Sub, next, back);
+        let k_half = self.s.m.f32(0x3F00_0000);
+        let mid = self.s.m.bin(c, Bin::Mul, gap, k_half);
+        let over = self.s.m.cmp(c, pred::OGT, rest, mid);
+        let tie = self.s.m.cmp(c, pred::OEQ, rest, mid);
+        let low = self.s.m.bin(c, Bin::And, hz, one);
+        let zero = k(self, 0);
+        let odd = self.s.m.cmp(c, pred::NE, low, zero);
+        let tie_odd = self.s.m.bin(c, Bin::And, tie, odd);
+        let up = self.s.m.bin(c, Bin::Or, over, tie_odd);
+        let r = self.s.m.select(c, up, h1, hz);
+        self.s.m.bin(c, Bin::Or, r, sign)
+    }
+
+    /// Direct native SM 6.2 `fptrunc` to `half` (ported from Jaxe's `OPT_NATIVE_F16`,
+    /// GPL-3.0-or-later).
+    fn f16_hw(&mut self, f: V) -> V {
+        let c = self.cur;
+        let (half, i16t) = (self.s.m.half(), self.s.m.int(16));
+        let h = self.s.m.cast(c, Cast::FpTrunc, f, half);
+        let bits = self.s.m.cast(c, Cast::Bitcast, h, i16t);
+        self.s.flags |= flags::NATIVE_16BIT;
+        self.s.m.cast(c, Cast::ZExt, bits, self.s.t.i32)
     }
 
     /// [`Self::f16_bits_emulated`]'s result by a shorter sequence of operations D3D fixes

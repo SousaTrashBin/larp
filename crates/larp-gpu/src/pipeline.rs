@@ -110,10 +110,15 @@ fn shader_hashed(stage: &'static str, bytes: &[u8], full: blake3::Hash) -> Arc<S
         .or_insert_with(|| {
             KEPT[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             KEPT[1].fetch_add(bytes.len() as u64, std::sync::atomic::Ordering::Relaxed);
+            let hash = full.to_hex()[..16].to_owned();
+            let container: Arc<[u8]> = match crate::nodof::patched(bytes, &hash) {
+                Some(patched) => Arc::from(patched),
+                None => Arc::from(bytes),
+            };
             Arc::new(Shader {
                 stage,
-                hash: full.to_hex()[..16].to_owned(),
-                container: Arc::from(bytes),
+                hash,
+                container,
                 translated: OnceLock::new(),
                 quad: OnceLock::new(),
                 cull: crate::cullfirst::of_container(stage, bytes),

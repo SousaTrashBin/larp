@@ -21,7 +21,8 @@ use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT, DXGI_FORMAT_R10G10B10A2_UNORM,
 };
 use windows::Win32::Graphics::Dxgi::{
-    CreateDXGIFactory1, DXGI_OUTPUT_DESC1, IDXGIFactory1, IDXGIOutput6, IDXGISwapChain3,
+    CreateDXGIFactory1, DXGI_HDR_METADATA_HDR10, DXGI_HDR_METADATA_TYPE_HDR10, DXGI_OUTPUT_DESC1,
+    IDXGIFactory1, IDXGIOutput6, IDXGISwapChain3, IDXGISwapChain4,
 };
 use windows::core::Interface;
 
@@ -305,9 +306,11 @@ pub fn display_info() -> Option<[f32; 3]> {
 }
 
 /// Configures the swap chain color space for HDR10 when `LARP_HDR=1` is active
-/// and the back buffer is 10-bit (`DXGI_FORMAT_R10G10B10A2_UNORM`).
+/// and the back buffer is 10-bit (`DXGI_FORMAT_R10G10B10A2_UNORM`), and sends
+/// HDR10 static mastering metadata (Rec.2020/D65, display luminance; from Jaxe).
 pub(crate) fn apply_swap_chain(swap_chain: &IDXGISwapChain3, format: DXGI_FORMAT) {
-    let want_hdr = display_info().is_some() && format == DXGI_FORMAT_R10G10B10A2_UNORM;
+    let info = display_info();
+    let want_hdr = info.is_some() && format == DXGI_FORMAT_R10G10B10A2_UNORM;
     let cs = if want_hdr {
         DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020
     } else {
@@ -317,9 +320,41 @@ pub(crate) fn apply_swap_chain(swap_chain: &IDXGISwapChain3, format: DXGI_FORMAT
     HDR_ACTIVE.store(want_hdr && ok, Ordering::Relaxed);
     if want_hdr {
         if ok {
+            if let Some([min_nits, max_nits, max_full_frame_nits]) = info {
+                set_metadata(swap_chain, min_nits, max_nits, max_full_frame_nits);
+            }
             tracing::info!("swap chain: HDR10 (DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020) active");
         } else {
             tracing::warn!("swap chain: SetColorSpace1(HDR10) failed; presenting SDR");
         }
+    }
+}
+
+/// Sends HDR10 static metadata: Rec.2020 primaries, D65 white point, and the
+/// display's mastering / peak / full-frame luminances.
+fn set_metadata(swap_chain: &IDXGISwapChain3, min_nits: f32, max_nits: f32, max_full_frame_nits: f32) {
+    let metadata = DXGI_HDR_METADATA_HDR10 {
+        RedPrimary: [35400, 14600],
+        GreenPrimary: [8500, 39850],
+        BluePrimary: [6550, 2300],
+        WhitePoint: [15635, 16450],
+        MaxMasteringLuminance: max_nits.round().clamp(0.0, u32::MAX as f32) as u32,
+        MinMasteringLuminance: (min_nits * 10_000.0).round().clamp(0.0, u32::MAX as f32) as u32,
+        MaxContentLightLevel: max_nits.round().clamp(0.0, u16::MAX as f32) as u16,
+        MaxFrameAverageLightLevel: max_full_frame_nits.round().clamp(0.0, u16::MAX as f32) as u16,
+    };
+    let Ok(chain) = swap_chain.cast::<IDXGISwapChain4>() else {
+        return;
+    };
+    // SAFETY: `metadata` is a plain `#[repr(C)]` struct of integers with no padding.
+    let bytes = unsafe {
+        std::slice::from_raw_parts(
+            (&raw const metadata).cast::<u8>(),
+            size_of::<DXGI_HDR_METADATA_HDR10>(),
+        )
+    };
+    // SAFETY: `bytes` points to a valid `DXGI_HDR_METADATA_HDR10` for the duration of the call.
+    if let Err(e) = unsafe { chain.SetHDRMetaData(DXGI_HDR_METADATA_TYPE_HDR10, Some(bytes)) } {
+        tracing::debug!(error = %e, "swap chain: SetHDRMetaData(HDR10) declined");
     }
 }

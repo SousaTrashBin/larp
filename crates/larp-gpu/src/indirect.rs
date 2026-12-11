@@ -614,12 +614,56 @@ const BOUNDED: &[(&str, Bound)] = &[
 ];
 
 /// Whether an indirect dispatch of program `hash` is executed as the title
-/// made it, and why: every program but those of [`OVER`].
+/// made it, and why: every program but those of [`OVER`], and above
+/// [`BIG_RENDER`] pixels (4K/VSR) programs nothing bounds (`Bound::Unread`)
+/// are split into parts so tiles past `PART` groups in X still run (ported
+/// from Jaxe's `JAXE_SPLIT_UNREAD`, GPL-3.0-or-later).
 pub(crate) fn bounded(hash: &str) -> Option<Bound> {
     if OVER.binary_search(&hash).is_ok() {
         return None;
     }
-    Some(BOUNDED.binary_search_by(|(h, _)| (*h).cmp(hash)).map_or(Bound::Unread, |i| BOUNDED[i].1))
+    match BOUNDED.binary_search_by(|(h, _)| (*h).cmp(hash)) {
+        Ok(i) => Some(BOUNDED[i].1),
+        Err(_) if big_render() => None,
+        Err(_) => Some(Bound::Unread),
+    }
+}
+
+/// Render pixels past which [`bounded`] splits programs nothing bounds.
+const BIG_RENDER: u64 = 4_000_000;
+
+/// Whether the render size (reported display mode times upscaler scale)
+/// passes [`BIG_RENDER`]; `LARP_SPLIT_UNREAD=1`/`0` forces it. Read once.
+fn big_render() -> bool {
+    static BIG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *BIG.get_or_init(|| {
+        let forced = std::env::var("LARP_SPLIT_UNREAD").ok().map(|v| v.trim() == "1");
+        let (w, h) = larp_core::NATIVE_OUTPUT.get().copied().unwrap_or_else(|| {
+            use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN};
+            // SAFETY: plain Win32 query.
+            let (sw, sh) = unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) };
+            if sw > 0 && sh > 0 { (sw as u32, sh as u32) } else { (2560, 1440) }
+        });
+        let scale = if std::env::var("LARP_UPSCALER").is_ok_and(|v| v.trim().eq_ignore_ascii_case("off")) {
+            1.0
+        } else {
+            std::env::var("LARP_UPSCALER_SCALE")
+                .ok()
+                .and_then(|v| v.trim().parse::<f64>().ok())
+                .unwrap_or(2.0 / 3.0)
+                .clamp(0.1, 1.0)
+        };
+        let pixels = (f64::from(w) * scale) as u64 * (f64::from(h) * scale) as u64;
+        let big = forced.unwrap_or(pixels > BIG_RENDER);
+        if big || forced.is_some() {
+            tracing::info!(
+                pixels,
+                big,
+                "indirect: dispatches nothing bounds executed in parts at this render size (LARP_SPLIT_UNREAD)"
+            );
+        }
+        big
+    })
 }
 
 /// Diagnostics: in `list`, before the execution of the record at `src` of a
