@@ -133,9 +133,11 @@ $env:LARP_WORLD_MENU = '1'          # #2109 F10 World page (weather, time, vehic
 $env:LARP_MIP_BIAS = '-1.585'    # 2026-12-10: Quality (upscaler_scale 0.667), FSR 4 docs "Mipmap biasing": log2(render/display) - 1.0 = -1.58 at Quality; was -0.415 for 0.75. Not used with -Ports (cleared below: that build passes the game's own -1.585 through). Old note: log2(1920/2560), FSR at 1920x1088 -> 2560x1440. auto-soft stayed +0: the title makes its samplers before the upscaler exists. Change with the render size; was 'auto-soft'  # #2018 AMD FSR formula log2(render/display): -0.585 at quality. NOT '1' (that is +1.0, blurrier)
 $env:LARP_MEM_LOG = '1'             # #2073 10s VRAM breakdown + DXGI budget overrun logging (on: tracking the dressing-room slowdown; runtime-only, no re-warm)
 $env:LARP_CLASSIFY_UINT = '0'       # TEST (character trails, upstream #2908): shadow/raster tile classifiers as before v1.2.0. Trails gone = classifiers are the cause. Remove this line to go back (changes 3 shaders: re-prewarm)
-# v1.2.4 opt-in ports (off until tested on more cards; each is one switch):
-$env:LARP_MESH_EXACT = '1'           # exact mesh shader vertex/primitive counts (shader-cache change; jaxe: got past AMD device losses in mesh draws)
-$env:LARP_F16_NATIVE = '1'          # shorter bit-exact f32->f16 narrowing (shader-cache change)
+# v1.2.4 / v1.3.0 opt-in ports:
+# $env:LARP_MESH_EXACT = '1'         # commented out for RDNA 4 (jaxe: caused under-bridge shadow flicker on RX 9070 XT; mainly needed for RX 6000 / gun-shop crashes)
+$env:LARP_F16_NATIVE = 'hw-rne'      # native SM 6.2 fptrunc + exact RNE fixup (jaxe port; shader-cache change; can also A/B 'hw')
+$env:LARP_DOF = 'off'                # zero-cost Depth of Field removal (jaxe port; only 23 shaders retranslate)
+$env:LARP_TIMER_RES_US = '500'       # 0.5 ms Windows timer tick via NtSetTimerResolution (jaxe port)
 # The card decides two switches below: RX 6000 (RDNA 2) is not yet confirmed with LARP_KILLS_GO_ON,
 # and LARP_CASTABLE_FORMATS is for RDNA 4 (RX 9000) only.
 $gpuNames = try { (Get-CimInstance Win32_VideoController -ErrorAction Stop | ForEach-Object Name) -join '; ' } catch { '' }
