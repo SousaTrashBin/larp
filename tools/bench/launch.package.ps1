@@ -165,23 +165,22 @@ $env:LARP_AUDIO_OFFLOAD = '1'      # MiniXS: Opus decode (APU) and convolution r
 $env:LARP_RDNA_FLOAT = '0xf'       # 2026-12-10 bench: +1%, no visible change. Translator: default 0xd (exact RDNA max/min/med3/fract); 0xf adds legacy multiply (can give -0 for +0). Shader-cache change: comment out to go back
 $env:LARP_ASYNC_COMPUTE = '0'       # 2026-12-10 bench: async compute off, +7-9% fps on RX 9070 XT (the only clear win of the switch sweep)
 $env:LARP_SHARPENING = '0.4'        # 2026-12-10 bench: FSR's own sharpening (was off), +5-7% measured detail, no fps cost. Locks F10's sharpening row; 0..1
-# AMD FSR Ray Regeneration on the reflections (RX 9000, bin\fsr\amd_fidelityfx_denoiser_dx12.dll), in place
-# of the game's spatial filter. Test build: SPLIT=1 keeps the game's own result on the left half of the screen.
-if ($rdna4) {
-    $env:LARP_FSR_RR = '1'          # AMD FSR Ray Regeneration (whole screen); comment out to disable
-    # $env:LARP_FSR_RR_SPLIT = '1'  # A/B split: left half = game's own reflections, right half = AMD RR
-    # $env:LARP_FSR_RR_VIEW = 'noisy'   # the raw input instead (to check what goes in); 'weight' = the blend mask
-    # Standard AMD RR defaults (stability bias 1.0, radiance clip std k 50, upsharp 0).
-    # $env:LARP_FSR_RR_SHARP = '1'
-    # $env:LARP_FSR_RR_ROUGH_SCALE = '0.5'
-    # $env:LARP_FSR_RR_STABILITY = '0.5'
-    # $env:LARP_FSR_RR_CLIP_K = '20'
-    # $env:LARP_FSR_RR_UPSHARP = '0.15'
-    # $env:LARP_FSR_RR_SUBPIXEL = '0'        # 1 (default): guide inputs at the full-size pixel each ray was traced from (the game's ray word); 0 = 2x2 top left
-    # $env:LARP_FSR_RR_UPSCALE = 'bilinear'  # the half-size result to full size: 'cubic' (default, edge-aware Catmull-Rom) or 'bilinear'
-    $env:LARP_FSR_RR_BYPASS_TR = '1'         # 1 (default): fused LDS upsample + bypass past the game's reflection temporal pass; 0 = game's pass as before
-    if ($RrStability) { $env:LARP_FSR_RR_STABILITY = $RrStability }   # -RrStability 0 (series-x-rr-stability0.cmd): this run only
-}
+# AMD FSR Ray Regeneration on the reflections (RX 9000 / RDNA 4, bin\fsr\amd_fidelityfx_denoiser_dx12.dll),
+# in place of the game's spatial filter. 'auto' detects RDNA 4 natively via AGS (with adapter-name fallback).
+# Test build: SPLIT=1 keeps the game's own result on the left half of the screen.
+$env:LARP_FSR_RR = 'auto'           # AMD FSR Ray Regeneration on RDNA 4; comment out or set '0' to disable
+# $env:LARP_FSR_RR_SPLIT = '1'      # A/B split: left half = game's own reflections, right half = AMD RR
+# $env:LARP_FSR_RR_VIEW = 'noisy'   # the raw input instead (to check what goes in); 'weight' = the blend mask
+# Standard AMD RR defaults (stability bias 1.0, radiance clip std k 50, upsharp 0).
+# $env:LARP_FSR_RR_SHARP = '1'
+# $env:LARP_FSR_RR_ROUGH_SCALE = '0.5'
+# $env:LARP_FSR_RR_STABILITY = '0.5'
+# $env:LARP_FSR_RR_CLIP_K = '20'
+# $env:LARP_FSR_RR_UPSHARP = '0.15'
+# $env:LARP_FSR_RR_SUBPIXEL = '0'        # 1 (default): guide inputs at the full-size pixel each ray was traced from (the game's ray word); 0 = 2x2 top left
+# $env:LARP_FSR_RR_UPSCALE = 'bilinear'  # the half-size result to full size: 'cubic' (default, edge-aware Catmull-Rom) or 'bilinear'
+$env:LARP_FSR_RR_BYPASS_TR = '1'         # 1 (default): fused LDS upsample + bypass past the game's reflection temporal pass; 0 = game's pass as before
+if ($RrStability) { $env:LARP_FSR_RR_STABILITY = $RrStability }   # -RrStability 0 (series-x-rr-stability0.cmd): this run only
 if ($Ports) {
     # The ports build passes the game's own upscaler texture bias through (frontier 6d88d32), about -1.58 at
     # FSR's 2/3 scale: the hand-set bias above would add to it (shimmer), so it is cleared here.
@@ -222,7 +221,7 @@ if ($Ports) {
     $env:LARP_WEATHER_VERIFIED = '1'      # 2026-12-10 on: upstream 1.3.1's verified weather fix, the newest (expired holds, weather locks scripts leave, the story chapter's season; also F10 > Weather fix). Not with LARP_WEATHER_FIX or LARP_WEATHER=chapters
 }
 # Experimental (each one alone can be commented out if something looks wrong):
-if ($rdna4) { $env:LARP_CASTABLE_FORMATS = '1' }  # RDNA 4 DCC: written sRGB textures typed + castable instead of typeless (falls back if the driver refuses)
+$env:LARP_CASTABLE_FORMATS = 'auto' # RDNA 4 DCC (native AGS detection): written sRGB textures typed + castable instead of typeless (falls back if the driver refuses)
 $env:LARP_DESCRIPTOR_STRIPES = '1'  # up to 1,024 hashed descriptor-slot locks instead of 64 (8 recording threads)
 $env:LARP_MEMORY_ORPHANS = '1'      # free host copies of buffers the game freed after 8 idle frames (less card memory held)
 # $env:LARP_WEATHER_FIX = '1'        # dynamic weather and season fixes

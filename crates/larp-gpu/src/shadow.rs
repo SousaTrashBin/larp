@@ -4765,7 +4765,20 @@ fn fed_for(start: u64, len: u64, from: u64, to: u64) -> Option<Arc<Shadow>> {
 /// see, the one in the PC's memory then the CPU's side ([`card_for`]).
 fn mirrored(start: u64, len: u64) -> Option<Shadow> {
     let size = len.next_multiple_of(1 << 16);
-    let (buffer, data) = host()?.shared_buffer(crate::hostmem::Pool::Copies, size)?;
+    let host = host()?;
+    let mut slab = None;
+    let placed = crate::ownedslab::place_shared(size).and_then(|(heap, offset, placed)| {
+        let (buffer, data) = host
+            .shared_buffer_from(&heap, offset, size)
+            .filter(|(buffer, _)| crate::poolheap::hold(buffer, &heap))?;
+        crate::host::note_buffer("shared", &buffer, size);
+        slab = Some(placed);
+        Some((buffer, data))
+    });
+    let (buffer, data) = match placed {
+        Some(made) => made,
+        None => host.shared_buffer(crate::hostmem::Pool::Copies, size)?,
+    };
     crate::host::name(&buffer, || format!("title buffer {start:#x}+{len:#x}"));
     let (buffer, card) = match card_for(size) {
         Some(on_card) => {
@@ -4790,6 +4803,7 @@ fn mirrored(start: u64, len: u64) -> Option<Shadow> {
         tracing::trace!(start = format_args!("{start:#x}"), len, "host copy: a buffer's made");
     }
     let mut shadow = Shadow::new(buffer, data, gpu, start, len);
+    shadow.slab = slab;
     // A small one in the PC's memory alone: counted alive until its drop.
     if card.is_none() && size < CARD_LEAST {
         SMALL[0].fetch_add(1, Ordering::Relaxed);

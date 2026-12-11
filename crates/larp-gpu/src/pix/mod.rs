@@ -122,7 +122,9 @@ fn compute_flags(mode: EnvMode, attached: bool) -> u8 {
 }
 
 fn refresh_flags() -> u8 {
-    let attached = CAPTURING.load(Ordering::Relaxed) || ATTACHED.load(Ordering::Relaxed);
+    let attached = CAPTURING.load(Ordering::Relaxed)
+        || ATTACHED.load(Ordering::Relaxed)
+        || crate::ags::markers_enabled();
     let flags = compute_flags(env_mode(), attached);
     FLAGS.store(flags, Ordering::Relaxed);
     flags
@@ -147,6 +149,12 @@ pub(crate) fn capturing() -> bool {
 /// (e.g. launched under PIX directly).
 pub(crate) fn mark_attached() {
     ATTACHED.store(true, Ordering::Relaxed);
+    refresh_flags();
+    crate::ags::sync_markers_with_pix();
+}
+
+/// Refreshes marker forwarding flags once AMD AGS RGD user markers become active.
+pub(crate) fn refresh_for_ags() {
     refresh_flags();
 }
 

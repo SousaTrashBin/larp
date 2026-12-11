@@ -162,10 +162,17 @@ static DENOISED: AtomicU64 = AtomicU64::new(0);
 static SKIPPED: AtomicU64 = AtomicU64::new(0);
 
 /// Whether the denoiser is asked for and still usable.
+/// Supports `LARP_FSR_RR=1` (forced on) and `LARP_FSR_RR=auto` (enabled on
+/// AMD RDNA 4 GPUs via native AGS `AGSGPUInfo`, with adapter-name fallback).
 pub(crate) fn on() -> bool {
     static ASKED: OnceLock<bool> = OnceLock::new();
     *ASKED.get_or_init(|| {
-        let asked = flag("LARP_FSR_RR").unwrap_or(false);
+        let asked = match flag("LARP_FSR_RR") {
+            Some(v) => v,
+            None => std::env::var("LARP_FSR_RR")
+                .is_ok_and(|v| v.trim().eq_ignore_ascii_case("auto"))
+                && crate::host::host().is_some_and(|h| h.is_rdna4()),
+        };
         if asked {
             tracing::info!(
                 split = flag("LARP_FSR_RR_SPLIT").unwrap_or(false),

@@ -3062,11 +3062,20 @@ pub(crate) fn mip_slots_to_remake(handle: u64) -> (Vec<u64>, BTreeSet<u64>) {
 /// for all mip handles shown in a single `Host::mips_send` drain.
 pub(crate) fn mip_slots_to_remake_batch(handles: &[(u64, Arc<Hosted>)]) -> (Vec<u64>, BTreeSet<u64>) {
     with_registry(|r| {
+        let mut seen_handles = crate::host::FastSet::default();
+        let mut seen_slots = crate::host::FastSet::default();
         let mut shown = Vec::new();
         let mut creation = BTreeSet::new();
         for (handle, _) in handles {
+            if !seen_handles.insert(*handle) {
+                continue;
+            }
             if let Some(v) = r.by_address.get(handle) {
-                shown.extend(v.iter().map(|(h, _)| *h));
+                for &(slot, _) in v {
+                    if seen_slots.insert(slot) {
+                        shown.push(slot);
+                    }
+                }
             }
             creation.extend(r.take_creation_slots(*handle));
         }

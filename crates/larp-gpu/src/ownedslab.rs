@@ -51,7 +51,12 @@ struct Counts {
     kept: AtomicU64,
 }
 
-static COUNTS: Counts = Counts {
+static DEFAULT_COUNTS: Counts = Counts {
+    live: AtomicU64::new(0),
+    kept: AtomicU64::new(0),
+};
+
+static SHARED_COUNTS: Counts = Counts {
     live: AtomicU64::new(0),
     kept: AtomicU64::new(0),
 };
@@ -115,14 +120,27 @@ struct Slabs<H> {
 }
 
 impl<H: Clone> Slabs<H> {
-    /// A heap and an offset in it, never placed before, for a buffer of
-    /// `size` bytes, made by `make` if the last does not hold it; `None`
-    /// for a copy to commit on its own.
-    fn place(&mut self, size: u64, make: impl FnOnce() -> Option<H>) -> Option<(H, u64, Placed)> {
-        if size == 0 || size > LARGEST {
-            return None;
+    /// Detaches `self.now` when every copy placed in it has already been
+    /// dropped (`Arc::strong_count(&n.book) == 1`), dropping `book` under lock
+    /// so `counts.kept` reflects the freed heap before `may_grow` runs while
+    /// returning `heap` to be dropped outside the lock.
+    fn take_empty_now(&mut self) -> Option<H> {
+        let empty = self.now.as_ref().is_some_and(|n| Arc::strong_count(&n.book) == 1);
+        if empty {
+            let Now { heap, book, .. } = self.now.take().unwrap();
+            drop(book);
+            Some(heap)
+        } else {
+            None
         }
-        let bytes = size.next_multiple_of(ALIGN);
+    }
+
+    /// Tries to place `bytes` (already aligned to `ALIGN`) in the current heap.
+    /// Returns `Ok(Some(...))` on hit, `Ok(None)` when `may_grow` forbids a new
+    /// heap (leaving a non-empty `self.now` intact), or `Err(())` when the
+    /// caller should create a new heap outside the lock, along with any empty
+    /// full `self.now` heap detached for drop outside the lock.
+    fn try_place_or_need_heap(&mut self, bytes: u64) -> (Result<Option<(H, u64, Placed)>, ()>, Option<H>) {
         let counts = self.counts;
         if let Some(n) = self.now.as_mut()
             && let Some((at, end)) = fit(n.next, bytes)
@@ -133,17 +151,45 @@ impl<H: Clone> Slabs<H> {
                 book: n.book.clone(),
                 bytes,
             };
-            return Some((n.heap.clone(), at, placed));
+            return (Ok(Some((n.heap.clone(), at, placed))), None);
         }
-        // The last heap is let go here: the copies in it hold it.
-        self.now = None;
+        let retired_empty = self.take_empty_now();
         if !may_grow(counts.live.load(Relaxed), counts.kept.load(Relaxed), bytes) {
-            return None;
+            return (Ok(None), retired_empty);
         }
-        let heap = make()?;
+        (Err(()), retired_empty)
+    }
+
+    /// Re-checks `self.now` and `may_grow` under lock after an unlocked `make()`,
+    /// installing `heap` only if still needed and within the bound. Returns any
+    /// discarded, empty-retired, or replaced heap for drop outside the lock.
+    fn install_and_place(
+        &mut self,
+        bytes: u64,
+        heap: H,
+    ) -> (Option<(H, u64, Placed)>, Option<H>, Option<Now<H>>, Option<H>) {
+        let counts = self.counts;
+        if let Some(n) = self.now.as_mut()
+            && let Some((at, end)) = fit(n.next, bytes)
+        {
+            n.next = end;
+            counts.live.fetch_add(bytes, Relaxed);
+            let placed = Placed {
+                book: n.book.clone(),
+                bytes,
+            };
+            return (Some((n.heap.clone(), at, placed)), Some(heap), None, None);
+        }
+        let retired_empty = self.take_empty_now();
+        if !may_grow(counts.live.load(Relaxed), counts.kept.load(Relaxed), bytes) {
+            return (None, Some(heap), None, retired_empty);
+        }
+        let Some((at, end)) = fit(0, bytes) else {
+            return (None, Some(heap), None, retired_empty);
+        };
+        let old_now = self.now.take();
         counts.kept.fetch_add(HEAP, Relaxed);
         let book = Arc::new(Book { counts });
-        let (at, end) = fit(0, bytes)?;
         counts.live.fetch_add(bytes, Relaxed);
         let placed = Placed {
             book: book.clone(),
@@ -154,16 +200,66 @@ impl<H: Clone> Slabs<H> {
             next: end,
             book,
         });
-        Some((heap, at, placed))
+        (Some((heap, at, placed)), None, old_now, retired_empty)
+    }
+
+    #[cfg(test)]
+    fn place(&mut self, size: u64, make: impl FnOnce() -> Option<H>) -> Option<(H, u64, Placed)> {
+        if size == 0 || size > LARGEST {
+            return None;
+        }
+        let bytes = size.next_multiple_of(ALIGN);
+        match self.try_place_or_need_heap(bytes).0 {
+            Ok(hit) => hit,
+            Err(()) => {
+                let heap = make()?;
+                self.install_and_place(bytes, heap).0
+            }
+        }
     }
 }
 
-static SLABS: Mutex<Slabs<ID3D12Heap>> = Mutex::new(Slabs {
-    counts: &COUNTS,
+fn place_unlocked<H: Clone>(
+    slabs: &Mutex<Slabs<H>>,
+    size: u64,
+    make: impl FnOnce() -> Option<H>,
+) -> Option<(H, u64, Placed)> {
+    if size == 0 || size > LARGEST {
+        return None;
+    }
+    let bytes = size.next_multiple_of(ALIGN);
+    let (need_heap, retired_empty) = {
+        let mut guard = slabs.lock().unwrap_or_else(|e| e.into_inner());
+        guard.try_place_or_need_heap(bytes)
+    };
+    drop(retired_empty);
+    if let Ok(hit) = need_heap {
+        return hit;
+    }
+    // Create the 16 MiB heap outside the lock so concurrent placers never
+    // stall on WDDM CreateHeap, then re-check both `now` and `may_grow`.
+    let heap = make()?;
+    let (res, unused, old_now, retired_empty) = {
+        let mut guard = slabs.lock().unwrap_or_else(|e| e.into_inner());
+        guard.install_and_place(bytes, heap)
+    };
+    drop(unused);
+    drop(old_now);
+    drop(retired_empty);
+    res
+}
+
+static DEFAULT_SLABS: Mutex<Slabs<ID3D12Heap>> = Mutex::new(Slabs {
+    counts: &DEFAULT_COUNTS,
     now: None,
 });
 
-/// A heap and an offset in it, never placed before, for a buffer of
+static SHARED_SLABS: Mutex<Slabs<ID3D12Heap>> = Mutex::new(Slabs {
+    counts: &SHARED_COUNTS,
+    now: None,
+});
+
+/// A device-local heap and an offset in it, never placed before, for a buffer of
 /// `size` bytes, and the place to keep with the copy; `None` for a copy to
 /// commit on its own.
 ///
@@ -175,20 +271,65 @@ pub(crate) fn place(size: u64) -> Option<(ID3D12Heap, u64, Placed)> {
     if !on() {
         return None;
     }
-    SLABS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .place(size, make)
+    place_unlocked(&DEFAULT_SLABS, size, make_default)
 }
 
-fn make() -> Option<ID3D12Heap> {
-    let host = crate::host::host()?;
-    let desc = D3D12_HEAP_DESC {
-        SizeInBytes: HEAP,
-        Properties: D3D12_HEAP_PROPERTIES {
+/// A CPU-visible `WRITE_BACK` L0 heap and offset in it, never placed before,
+/// for a mirrored buffer of `size` bytes; `None` to commit on its own.
+pub(crate) fn place_shared(size: u64) -> Option<(ID3D12Heap, u64, Placed)> {
+    if !on() {
+        return None;
+    }
+    place_unlocked(&SHARED_SLABS, size, make_shared)
+}
+
+fn make_default() -> Option<ID3D12Heap> {
+    make_heap(
+        D3D12_HEAP_PROPERTIES {
             Type: D3D12_HEAP_TYPE_DEFAULT,
             ..Default::default()
         },
+        crate::residency::Priority::Elevated,
+        &DEFAULT_COUNTS,
+        &DEFAULT_SAID,
+        "host copies of memory the GPU owns",
+    )
+}
+
+fn make_shared() -> Option<ID3D12Heap> {
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_CPU_PAGE_PROPERTY_WRITE_BACK, D3D12_HEAP_TYPE_CUSTOM, D3D12_MEMORY_POOL_L0,
+    };
+    make_heap(
+        D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_CUSTOM,
+            CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_WRITE_BACK,
+            MemoryPoolPreference: D3D12_MEMORY_POOL_L0,
+            ..Default::default()
+        },
+        crate::residency::Priority::Low,
+        &SHARED_COUNTS,
+        &SHARED_SAID,
+        "host copies of mirrored buffers (shared)",
+    )
+}
+
+/// Per pool: whether a refused heap was logged already, so each pool says so
+/// once.
+static DEFAULT_SAID: std::sync::Once = std::sync::Once::new();
+static SHARED_SAID: std::sync::Once = std::sync::Once::new();
+
+fn make_heap(
+    properties: D3D12_HEAP_PROPERTIES,
+    priority: crate::residency::Priority,
+    counts: &Counts,
+    said: &'static std::sync::Once,
+    label: &'static str,
+) -> Option<ID3D12Heap> {
+    let host = crate::host::host()?;
+    let desc = D3D12_HEAP_DESC {
+        SizeInBytes: HEAP,
+        Properties: properties,
         Alignment: 0,
         Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
     };
@@ -196,18 +337,18 @@ fn make() -> Option<ID3D12Heap> {
     // SAFETY: plain creation.
     let made = unsafe { host.device.CreateHeap(&desc, &mut heap) };
     let Some(heap) = made.as_ref().ok().and(heap) else {
-        static SAID: std::sync::Once = std::sync::Once::new();
-        SAID.call_once(|| {
-            tracing::warn!(error = ?made.err(), "host copies: no heap to place them in: each is made on its own (said once)")
+        said.call_once(|| {
+            tracing::warn!(error = ?made.err(), "host copies: no heap to place them in ({label}): each is made on its own (said once)")
         });
         return None;
     };
     crate::hostmem::heap(crate::hostmem::Pool::Copies, &heap);
-    crate::host::name(&heap, || "host copies of memory the GPU owns".to_owned());
+    crate::residency::set_heap(&host.device, &heap, priority);
+    crate::host::name(&heap, || label.to_owned());
     tracing::debug!(
-        live_mb = COUNTS.live.load(Relaxed) >> 20,
-        kept_mb = (COUNTS.kept.load(Relaxed) + HEAP) >> 20,
-        "host copies: a heap made for copies of memory the GPU owns"
+        live_mb = counts.live.load(Relaxed) >> 20,
+        kept_mb = (counts.kept.load(Relaxed) + HEAP) >> 20,
+        "host copies: a heap made ({label})"
     );
     Some(heap)
 }
@@ -332,6 +473,125 @@ mod tests {
             placed > 0 && committed > 0,
             "placed {placed} committed {committed}"
         );
+    }
+
+    #[test]
+    fn concurrent_unlocked_create_reuses_winning_heap_and_keeps_now_when_capped() {
+        let c = counts();
+        let slabs = Mutex::new(Slabs::<u32> {
+            counts: c,
+            now: None,
+        });
+
+        let mut g = slabs.lock().unwrap();
+        assert!(g.try_place_or_need_heap(ALIGN).0.is_err());
+        drop(g);
+
+        let h1 = 101u32;
+        let h2 = 202u32;
+        let mut g = slabs.lock().unwrap();
+        let (first, unused1, _, _) = g.install_and_place(ALIGN, h1);
+        let first = first.unwrap();
+        assert_eq!((first.0, first.1), (101, 0));
+        assert!(unused1.is_none());
+
+        let (second, unused2, _, _) = g.install_and_place(ALIGN, h2);
+        let second = second.unwrap();
+        assert_eq!((second.0, second.1), (101, ALIGN));
+        assert_eq!(unused2, Some(202));
+        assert_eq!(c.kept.load(Relaxed), HEAP);
+
+        let book3 = Arc::new(Book { counts: c });
+        let _live_pin = book3.clone();
+        let mut g2_slabs = Slabs::<u32> {
+            counts: c,
+            now: Some(Now {
+                heap: 303,
+                next: HEAP,
+                book: book3,
+            }),
+        };
+        c.kept.store(2 * c.live.load(Relaxed) + SLACK, Relaxed);
+        assert!(matches!(g2_slabs.try_place_or_need_heap(ALIGN), (Ok(None), None)));
+        assert_eq!(g2_slabs.now.as_ref().unwrap().heap, 303);
+
+        let (capped, unused3, old3, empty3) = g2_slabs.install_and_place(ALIGN, 404);
+        assert!(capped.is_none());
+        assert_eq!(unused3, Some(404));
+        assert!(old3.is_none());
+        assert!(empty3.is_none());
+        assert_eq!(g2_slabs.now.as_ref().unwrap().heap, 303);
+    }
+
+    #[test]
+    fn default_and_shared_pools_keep_independent_counts() {
+        let default_before = (
+            DEFAULT_COUNTS.live.load(Relaxed),
+            DEFAULT_COUNTS.kept.load(Relaxed),
+        );
+        let shared_before = (
+            SHARED_COUNTS.live.load(Relaxed),
+            SHARED_COUNTS.kept.load(Relaxed),
+        );
+        let shared_slabs = Mutex::new(Slabs::<u32> {
+            counts: &SHARED_COUNTS,
+            now: None,
+        });
+        let got = place_unlocked(&shared_slabs, ALIGN, || Some(77)).unwrap();
+        assert_eq!(got.0, 77);
+        assert_eq!(
+            (
+                DEFAULT_COUNTS.live.load(Relaxed),
+                DEFAULT_COUNTS.kept.load(Relaxed),
+            ),
+            default_before
+        );
+        assert_eq!(SHARED_COUNTS.live.load(Relaxed), shared_before.0 + ALIGN);
+        assert_eq!(SHARED_COUNTS.kept.load(Relaxed), shared_before.1 + HEAP);
+        drop(got);
+        drop(shared_slabs);
+        assert_eq!(SHARED_COUNTS.live.load(Relaxed), shared_before.0);
+        assert_eq!(SHARED_COUNTS.kept.load(Relaxed), shared_before.1);
+    }
+
+    #[test]
+    fn empty_full_now_heap_is_retired_before_may_grow_check() {
+        let c = counts();
+        let slabs = Mutex::new(Slabs::<u32> {
+            counts: c,
+            now: None,
+        });
+        let next_id = AtomicU64::new(1);
+        let make = || Some(next_id.fetch_add(1, Relaxed) as u32);
+
+        let mut pinned = Vec::new();
+        for _ in 0..3 {
+            let keep = place_unlocked(&slabs, ALIGN, make).unwrap();
+            pinned.push(keep);
+            drop(place_unlocked(&slabs, LARGEST - ALIGN, make).unwrap());
+            for _ in 0..((HEAP / LARGEST) - 1) {
+                drop(place_unlocked(&slabs, LARGEST, make).unwrap());
+            }
+        }
+        assert_eq!(c.kept.load(Relaxed), 3 * HEAP);
+        assert_eq!(c.live.load(Relaxed), 3 * ALIGN);
+
+        for _ in 0..(HEAP / LARGEST) {
+            drop(place_unlocked(&slabs, LARGEST, make).unwrap());
+        }
+        assert_eq!(c.kept.load(Relaxed), 4 * HEAP);
+        assert_eq!(c.live.load(Relaxed), 3 * ALIGN);
+
+        let fifth = place_unlocked(&slabs, LARGEST, make).expect("empty full now heap should be retired before may_grow");
+        assert_eq!(fifth.0, 5);
+        assert_eq!(fifth.1, 0);
+        assert_eq!(c.kept.load(Relaxed), 4 * HEAP);
+        assert_eq!(c.live.load(Relaxed), 3 * ALIGN + LARGEST);
+        drop(fifth);
+        drop(pinned);
+        drop(slabs);
+        assert_eq!(c.kept.load(Relaxed), 0);
+        assert_eq!(c.live.load(Relaxed), 0);
     }
 }
 

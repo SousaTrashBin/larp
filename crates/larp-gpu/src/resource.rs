@@ -619,13 +619,20 @@ pub(crate) fn family(format: u32) -> u32 {
 /// sRGB formats and their linear twins.
 pub(crate) const SRGB: [(u32, u32); 3] = [(29, 28), (91, 87), (93, 88)];
 
-/// `LARP_CASTABLE_FORMATS=1`: sRGB textures with unordered access are made
+/// `LARP_CASTABLE_FORMATS=1` (or `auto` on RDNA 4, detected via AGS `AGSGPUInfo`
+/// with adapter-name fallback): sRGB textures with unordered access are made
 /// typed linear with their sRGB format in the cast list, so the copy keeps
 /// RDNA4 DCC and both the sRGB and the linear views stay valid. Off by
 /// default: such textures are typeless, as before.
 fn castable_formats() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("LARP_CASTABLE_FORMATS").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| match std::env::var("LARP_CASTABLE_FORMATS").ok().as_deref().map(str::trim) {
+        Some(v) if v.eq_ignore_ascii_case("1") => true,
+        Some(v) if v.eq_ignore_ascii_case("auto") => {
+            crate::host::host().is_some_and(|h| h.is_rdna4())
+        }
+        _ => false,
+    })
 }
 
 /// The whole cast list a typed linear copy of the sRGB format `srgb` is made
