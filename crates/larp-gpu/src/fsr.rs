@@ -533,29 +533,9 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
                 _ => crate::dlss::input_resource(list, named[i]),
             })
             .collect();
-        if runtime.library == ffx::Library::Amd {
-            static LAST_MASKS: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(u8::MAX);
-            let mask = |i: usize| u8::from(!named[i].is_null()) | (u8::from(host[i].is_some()) << 1);
-            let (reactive, composition) = (mask(4), mask(5));
-            let masks = reactive | (composition << 2);
-            if LAST_MASKS.load(Relaxed) != masks && LAST_MASKS.swap(masks, Relaxed) != masks {
-                if reactive == 1 || composition == 1 {
-                    tracing::warn!(
-                        reactive_missing = reactive == 1,
-                        composition_missing = composition == 1,
-                        "FSR upscaling: a title-supplied mask has no host texture"
-                    );
-                } else {
-                    tracing::info!(
-                        reactive = reactive == 3,
-                        composition = composition == 3,
-                        "FSR upscaling: mask bindings"
-                    );
-                }
-            }
-        }
         let missing: Vec<usize> = REQUIRED.into_iter().chain([OUTPUT]).filter(|&i| host[i].is_none()).collect();
         let mut result = None;
+        let mut generated_reactive = false;
         if missing.is_empty() {
             let mut d = title;
             d.header.next = std::ptr::null_mut();
@@ -580,9 +560,33 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
                 d.reset = 1;
             }
             let mut context = runtime.context.lock().unwrap_or_else(|e| e.into_inner());
+            let prepared_reactive = if runtime.library == ffx::Library::Amd && host[4].is_none() {
+                if let Some(host_color) = host[0] {
+                    crate::fsr_reactive::generate(
+                        list,
+                        api,
+                        &mut context,
+                        ctx_flags,
+                        host_color,
+                        d.resources[0],
+                        title.render,
+                    )
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            if let Some(ref mask) = prepared_reactive {
+                d.resources[4] = ffx::resource(&mask.texture, ffx::STATE_COMPUTE_READ);
+                generated_reactive = true;
+            }
             // SAFETY: the runtime's context, an open host list and live
             // host resources.
             result = Some(unsafe { (api.dispatch)(&mut *context, &d.header) });
+            if let Some(mask) = prepared_reactive {
+                crate::fsr_reactive::finish(list, mask);
+            }
         } else {
             SKIPPED.fetch_add(1, Relaxed);
             static SAID: AtomicBool = AtomicBool::new(false);
@@ -596,6 +600,28 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
         }
         let after: Vec<_> = moved.iter().map(|&(i, from, to)| (named[i] as usize, u32::MAX, to, from)).collect();
         crate::barriers::title_transitions(list, &after);
+        if runtime.library == ffx::Library::Amd {
+            static LAST_MASKS: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(u8::MAX);
+            let mask = |i: usize| u8::from(!named[i].is_null()) | (u8::from(host[i].is_some()) << 1);
+            let (reactive, composition) = (mask(4), mask(5));
+            let masks = reactive | (composition << 2) | (u8::from(generated_reactive) << 4);
+            if LAST_MASKS.load(Relaxed) != masks && LAST_MASKS.swap(masks, Relaxed) != masks {
+                if reactive == 1 || composition == 1 {
+                    tracing::warn!(
+                        reactive_missing = reactive == 1,
+                        composition_missing = composition == 1,
+                        "FSR upscaling: a title-supplied mask has no host texture"
+                    );
+                } else {
+                    tracing::info!(
+                        reactive = reactive == 3 || generated_reactive,
+                        reactive_generated = generated_reactive,
+                        composition = composition == 3,
+                        "FSR upscaling: mask bindings"
+                    );
+                }
+            }
+        }
         let Some(result) = result else { return };
         // The runtime left the list in a state of its own.
         state.after_foreign(list);

@@ -3546,6 +3546,8 @@ pub(crate) struct HostList {
     repeat: std::sync::atomic::AtomicU8,
     /// The hudless copy this list recorded (`crate::hudless`), taken at its submission.
     hudless: std::sync::atomic::AtomicU64,
+    /// The pre-alpha colour copy this list recorded (`crate::fsr_reactive`), taken at dispatch or submission.
+    reactive_copy: std::sync::atomic::AtomicU64,
     /// With [`fill_late`]: fills of this submission done on the card, in its
     /// prelude: the scratch chunk and the offset in it, the host copy and
     /// the offset in its buffer, the bytes.
@@ -8164,6 +8166,7 @@ impl Host {
                 rt_write: std::sync::atomic::AtomicBool::new(false),
                 repeat: std::sync::atomic::AtomicU8::new(0),
                 hudless: std::sync::atomic::AtomicU64::new(0),
+                reactive_copy: std::sync::atomic::AtomicU64::new(0),
                 card_fills: Mutex::default(),
                 card_declared: Mutex::default(),
                 card_closed: Mutex::default(),
@@ -11451,6 +11454,7 @@ impl Host {
                 crate::allocators::skipped_untouched();
                 crate::cardzones::discard(list);
                 crate::hudless::submitted(list.take_hudless());
+                crate::fsr_reactive::submitted(list.take_reactive_copy());
             } else {
                 // Its title barriers run, in this order: the layouts they
                 // leave are the textures' from here.
@@ -11459,6 +11463,7 @@ impl Host {
                 // Frame generation's colour without the interface: a copy this list recorded
                 // before the title's interface composite is the frame's (`crate::hudless`).
                 crate::hudless::submitted(list.take_hudless());
+                crate::fsr_reactive::submitted(list.take_reactive_copy());
             }
             // A list that ends at a bottom-of-pipe value write a queue may
             // wait for ends a group: the fence is signalled behind it, and
@@ -12392,6 +12397,7 @@ impl HostList {
         self.rt_write.store(false, Ordering::Relaxed);
         self.repeat.store(0, Ordering::Relaxed);
         self.hudless.store(0, Ordering::Relaxed);
+        self.reactive_copy.store(0, Ordering::Relaxed);
         if let Some(c) = self.card_constants.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
             // Every submission of the list has run: the buffer is free, and
             // in the common state again.
@@ -13026,6 +13032,21 @@ impl HostList {
     /// As [`HostList::hudless`], taken.
     pub(crate) fn take_hudless(&self) -> u64 {
         self.hudless.swap(0, Ordering::Relaxed)
+    }
+
+    /// A pre-alpha colour copy for FSR reactive mask generation (`crate::fsr_reactive`).
+    pub(crate) fn mark_reactive_copy(&self, id: u64) {
+        self.reactive_copy.store(id, Ordering::Relaxed);
+    }
+
+    /// The pre-alpha colour copy this list recorded, if any.
+    pub(crate) fn reactive_copy(&self) -> u64 {
+        self.reactive_copy.load(Ordering::Relaxed)
+    }
+
+    /// As [`HostList::reactive_copy`], taken.
+    pub(crate) fn take_reactive_copy(&self) -> u64 {
+        self.reactive_copy.swap(0, Ordering::Relaxed)
     }
 
     /// Marks this host list as title-owned so `Host::submit` may skip it when untouched.
@@ -19191,6 +19212,7 @@ pub(crate) mod pix_test_support {
             rt_write: std::sync::atomic::AtomicBool::new(false),
             repeat: std::sync::atomic::AtomicU8::new(0),
             hudless: std::sync::atomic::AtomicU64::new(0),
+            reactive_copy: std::sync::atomic::AtomicU64::new(0),
             card_fills: Mutex::default(),
             card_declared: Mutex::default(),
             card_closed: Mutex::default(),

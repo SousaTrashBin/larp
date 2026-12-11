@@ -64,6 +64,7 @@ pub mod mfg;
 pub mod slfg;
 pub mod ffx;
 pub mod fsr;
+mod fsr_reactive;
 pub mod fsrrr;
 pub mod xess;
 mod xefg;

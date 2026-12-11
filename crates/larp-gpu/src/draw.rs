@@ -6801,6 +6801,22 @@ impl State {
         crate::hudless::before_target_draw(list, target as This, p, triangle, &self.scissors);
     }
 
+    /// Before a graphics draw into `self.targets[0]`: if it targets a known
+    /// AMD FSR upscaler colour texture and marks the start of alpha-blended
+    /// transparency, copies the pre-alpha colour for reactive mask generation.
+    fn before_reactive_target(&self, list: &HostList) {
+        let Some(&target) = self.targets.first() else {
+            return;
+        };
+        let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
+            return;
+        };
+        if p.compute {
+            return;
+        }
+        crate::fsr_reactive::before_target_draw(list, target as This, p);
+    }
+
     pub(crate) fn draw(
         &mut self,
         list: &HostList,
@@ -6816,6 +6832,9 @@ impl State {
         self.trace("draw", vertices, first);
         if crate::hudless::wanted() {
             self.before_shown_target(list, vertices == 3 && instances == 1);
+        }
+        if crate::fsr_reactive::enabled() {
+            self.before_reactive_target(list);
         }
         let ready = self.prepare(list, false);
         // A pipeline with the rectangle geometry stage draws the title's
@@ -7132,6 +7151,9 @@ impl State {
         if crate::hudless::wanted() {
             self.before_shown_target(list, false);
         }
+        if crate::fsr_reactive::enabled() {
+            self.before_reactive_target(list);
+        }
         let ran = !lost && self.prepare(list, true);
         if ran {
             #[cfg(feature = "diagnostics")]
@@ -7330,6 +7352,11 @@ impl State {
             (clamped, at)
         };
         let bounded = clamped.as_ref().unwrap_or(&args.buffer);
+        if matches!(kind, DRAW | INDEXED | MESH) && crate::fsr_reactive::enabled() {
+            if let Some(&target) = self.targets.first() {
+                crate::fsr_reactive::before_target_draw(list, target as This, p);
+            }
+        }
         let ran = match kind {
             DRAW | INDEXED => self.prepare_with(list, p, kind == INDEXED),
             MESH => self.prepare_with(list, p, false),

@@ -582,6 +582,9 @@ pub(crate) struct HostPipeline {
     /// A quad mask variant (`super::quad_pipeline`) of a title pipeline with
     /// no pixel stage, which it was given (`super::quad_mask_stage`).
     pub(crate) quad_stage: bool,
+    /// Non-additive alpha blending with depth writes disabled on RT0:
+    /// used by `crate::fsr_reactive` to spot the opaque -> transparent boundary.
+    pub(crate) alpha_blend: bool,
     /// What the card's time spent in it goes under (`crate::cardzones::pipeline`): made at its
     /// first mark and kept for the run.
     pub(crate) card_name: std::sync::OnceLock<&'static str>,
@@ -927,6 +930,7 @@ impl HostPipeline {
                 samples: 1,
                 sample_mask: u32::MAX,
                 quad_stage: false,
+                alpha_blend: false,
                 card_name: std::sync::OnceLock::new(),
             });
         }
@@ -952,6 +956,16 @@ impl HostPipeline {
         // The variant's sample mask: all enabled, the quad mask in its place.
         let sample_mask = if quad { u32::MAX } else { g.sample_mask };
         let state = if quad { format!("{} quad mask", g.describe()) } else { g.describe() };
+        let alpha_blend = {
+            let rt0 = &g.blend.RenderTarget[0];
+            let blend_on = rt0.BlendEnable.as_bool();
+            let additive = rt0.BlendOp == D3D12_BLEND_OP_ADD
+                && rt0.SrcBlend == D3D12_BLEND_ONE
+                && rt0.DestBlend == D3D12_BLEND_ONE;
+            let depth_write = g.depth.DepthEnable.as_bool()
+                && g.depth.DepthWriteMask == D3D12_DEPTH_WRITE_MASK_ALL;
+            blend_on && !additive && !depth_write
+        };
         if mesh.is_some() {
             // "triangles": the stream names its topology (`mesh_pipeline`).
             let name = super::blobs::name("mesh triangles", &root_blob, &[dxil(0), dxil(1)], &state);
@@ -984,6 +998,7 @@ impl HostPipeline {
                 samples: g.samples.Count.max(1),
                 sample_mask: g.sample_mask,
                 quad_stage: quad_stage.is_some(),
+                alpha_blend,
                 card_name: std::sync::OnceLock::new(),
             });
         }
@@ -1110,6 +1125,7 @@ impl HostPipeline {
             samples: g.samples.Count.max(1),
             sample_mask: g.sample_mask,
             quad_stage: quad_stage.is_some(),
+            alpha_blend,
             card_name: std::sync::OnceLock::new(),
             state: {
                 let (d, r, b) = (&g.depth, &g.rasterizer, &g.blend.RenderTarget[0]);
