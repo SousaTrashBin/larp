@@ -97,8 +97,9 @@ $env:LARP_ANTILAG2_FG = '1'
 $env:LARP_FSR_FG_PROXY = '1'
 # FSR 4's frame generation (4.0.2) on that swap chain: fewer shadow, particle and edge artifacts than 3.1.
 # Cards whose runtime refuses it fall back to FSR 3.1's frame generation by themselves.
-$env:LARP_FSR_FG_VERSION = 'default' # newest the card offers (FSR 4); '3.1.6' = the fork's car/screen-edge FG fixes work; '4.0.2' = newer FG, those fixes off (switching costs no re-prewarm)
-# $env:LARP_FSR_FG_SWAPCHAIN_VERSION = '4.0' # AMD's 4.0 presenter instead of 3.1 (a device removal was reported on RDNA 4)
+$env:LARP_FSR_FG_VERSION = '4.0'     # 2026-12-10: FSR 4's ML frame generation by default. 'default' = with LARP_FSR_FG_PROXY=1 FSR 3.1's FG (3.1.6: the fork's car/screen-edge FG fixes work); '4.0' = FSR 4's FG (4.0.2, ran fine on the 3.1 swap chain 2026-12-10, same fps), those fixes off (switching costs no re-prewarm)
+$env:LARP_FSR_FG_UI = '1'            # 2026-12-10: the HUD goes to AMD's FG swap chain as its own UI texture, laid sharp over every real and generated frame (needs the bench/harness-20261210 build or newer; older exes ignore it)
+$env:LARP_FSR_FG_SWAPCHAIN_VERSION = '4.0'  # 2026-12-10: AMD's 4.0 presenter = driver-assisted frame pacing (automatic: Adrenalin 26.10.1+, borderless/exclusive fullscreen, VSync off, inside the VRR range). Bench: frame-to-frame pacing 0.13 ms vs 1.17 ms on 3.1, +3% frames shown, no crash. A device removal was once reported on RDNA 4: if the GPU crashes with FG on, comment this line out (back to 3.1)
 # Intel XeSS (F10 upscaler; LARP_XESS_FG=2 for its frame generation): put Intel's libxess*.dll and libxell.dll in bin\xess.
 $xess = Join-Path $bin 'xess'
 if (Test-Path -LiteralPath (Join-Path $xess 'libxess.dll')) { $env:LARP_XESS_PATH = $xess }
@@ -129,7 +130,7 @@ $env:LARP_UNIFORM_LOADS = '1'       # #1001 AMD scalar compute loads (shader-cac
 # $env:LARP_MFG_UNLOCKER = '1'
 # $env:LARP_HDR = '1'               # #2046/#2051 HDR10 output (also toggleable in F10)
 $env:LARP_WORLD_MENU = '1'          # #2109 F10 World page (weather, time, vehicle spawn, player/vehicle)
-$env:LARP_MIP_BIAS = '-0.415'    # log2(1920/2560), FSR at 1920x1088 -> 2560x1440. auto-soft stayed +0: the title makes its samplers before the upscaler exists. Change with the render size; was 'auto-soft'  # #2018 AMD FSR formula log2(render/display): -0.585 at quality. NOT '1' (that is +1.0, blurrier)
+$env:LARP_MIP_BIAS = '-1.585'    # 2026-12-10: Quality (upscaler_scale 0.667), FSR 4 docs "Mipmap biasing": log2(render/display) - 1.0 = -1.58 at Quality; was -0.415 for 0.75. Not used with -Ports (cleared below: that build passes the game's own -1.585 through). Old note: log2(1920/2560), FSR at 1920x1088 -> 2560x1440. auto-soft stayed +0: the title makes its samplers before the upscaler exists. Change with the render size; was 'auto-soft'  # #2018 AMD FSR formula log2(render/display): -0.585 at quality. NOT '1' (that is +1.0, blurrier)
 $env:LARP_MEM_LOG = '1'             # #2073 10s VRAM breakdown + DXGI budget overrun logging (on: tracking the dressing-room slowdown; runtime-only, no re-warm)
 $env:LARP_CLASSIFY_UINT = '0'       # TEST (character trails, upstream #2908): shadow/raster tile classifiers as before v1.2.0. Trails gone = classifiers are the cause. Remove this line to go back (changes 3 shaders: re-prewarm)
 # v1.2.4 opt-in ports (off until tested on more cards; each is one switch):
@@ -161,7 +162,9 @@ $env:LARP_DSTORAGE_PRIORITY = '0'  # MiniXS rc.4: DirectStorage workers at norma
 $env:LARP_AUDIO_OFFLOAD = '1'      # MiniXS: Opus decode (APU) and convolution reverb (DSP) on their own threads, off the title's mixer thread
 # $env:LARP_APU_THREADS = '4'      # APU decoder threads (1..16); LARP_DSP_THREADS = '2' (1..8)
 # $env:LARP_DSP_GAIN = '0.5'       # scale DSP reverb gains (0..4, default 1); try 0.5 if reverb sounds hot or clips
-# $env:LARP_RDNA_FLOAT = '0xf'     # translator: default 0xd (exact RDNA max/min/med3/fract); 0xf adds legacy multiply (can give -0 for +0)
+$env:LARP_RDNA_FLOAT = '0xf'       # 2026-12-10 bench: +1%, no visible change. Translator: default 0xd (exact RDNA max/min/med3/fract); 0xf adds legacy multiply (can give -0 for +0). Shader-cache change: comment out to go back
+$env:LARP_ASYNC_COMPUTE = '0'       # 2026-12-10 bench: async compute off, +7-9% fps on RX 9070 XT (the only clear win of the switch sweep)
+$env:LARP_SHARPENING = '0.4'        # 2026-12-10 bench: FSR's own sharpening (was off), +5-7% measured detail, no fps cost. Locks F10's sharpening row; 0..1
 # AMD FSR Ray Regeneration on the reflections (RX 9000, bin\fsr\amd_fidelityfx_denoiser_dx12.dll), in place
 # of the game's spatial filter. Test build: SPLIT=1 keeps the game's own result on the left half of the screen.
 if ($rdna4) {
@@ -208,7 +211,7 @@ if ($Ports) {
     $env:LARP_RT_FAST_TRACE = '1'         # GimzzyLarp: RT structures built for faster tracing (top levels, never-refitted bottom levels)
     $env:LARP_RT_STRUCT_CACHE = '1'       # GimzzyLarp: a reloaded RT structure with the same inputs reuses the built one ('verify' to check it)
     $env:LARP_DSTORAGE_PREFETCH_MB = '6144' # GimzzyLarp: 1st run records reads, later runs preload 6 GB of them into the file cache
-    $env:LARP_ALIAS_SHARE = '1'           # jaxe: alias pool copies share memory on 16 GB cards too (RX 9070 XT: -650 MB VRAM, -760 MB RAM)
+    # $env:LARP_ALIAS_SHARE = '1'         # OFF 2026-12-10: the water / grass hue. jaxe: alias pool copies share memory on 16 GB cards too (RX 9070 XT: -650 MB VRAM, -760 MB RAM)
     $env:LARP_STREAM_AUTO = '1'           # jaxe: streaming pool starts at the floor and grows only when full and the card has room
     $env:LARP_STREAM_FLOOR_MB = '3600'    # jaxe's floor for Series X files (2000 left ground and trees missing)
     $env:LARP_LOAD_RESET = '1'            # jaxe: frame reset 5 s after a load (cures post-load shadow/light flicker; one hitch)
@@ -223,15 +226,16 @@ if ($Ports) {
     # LARP_DEFER_CACHED_COMPUTE (more hitching in play), LARP_KEEP_GRAPHICS_PIPELINES (needs 64 GB RAM),
     # LARP_DEFER_DISCARDS (RDNA 2 only), LARP_GPU_TIMING / LARP_PIX / LARP_D3D12_DRED (debug, slow).
     # LARP_TILES_AFTER_COPIES is on by itself in this build ('0' turns it off).
-    # $env:LARP_WEATHER_FIX = '1'         # this build's weather fix keeps mission weather (persist patch off)
-    # $env:LARP_WEATHER_VERIFIED = '1'    # or upstream 1.3.1's verified weather fix (also F10 > World > Weather fix); not with the line above
+    # $env:LARP_WEATHER_FIX = '1'         # older sov87 dynamic weather fix (keeps mission weather); not with the line below (it gives way to this one)
+    $env:LARP_WEATHER_VERIFIED = '1'      # 2026-12-10 on: upstream 1.3.1's verified weather fix, the newest (expired holds, weather locks scripts leave, the story chapter's season; also F10 > Weather fix). Not with LARP_WEATHER_FIX or LARP_WEATHER=chapters
 }
 # Experimental (each one alone can be commented out if something looks wrong):
 if ($rdna4) { $env:LARP_CASTABLE_FORMATS = '1' }  # RDNA 4 DCC: written sRGB textures typed + castable instead of typeless (falls back if the driver refuses)
 $env:LARP_DESCRIPTOR_STRIPES = '1'  # up to 1,024 hashed descriptor-slot locks instead of 64 (8 recording threads)
 $env:LARP_MEMORY_ORPHANS = '1'      # free host copies of buffers the game freed after 8 idle frames (less card memory held)
 # $env:LARP_WEATHER_FIX = '1'        # dynamic weather and season fixes
-# $env:LARP_NO_VIGNETTE = '1'; $env:LARP_NO_AIM_VIGNETTE = '1'; $env:LARP_NO_LENS_FLARE = '1'
+$env:LARP_NO_AIM_VIGNETTE = '1'     # 2026-12-10 on: no vignette / exposure re-meter when aiming or moving fast (VI-Patch spot-meter patch, byte-checked); fixes the aim stutter
+# $env:LARP_NO_LENS_FLARE = '1'      # no lens flares (taste; VI-Patch)
 # $env:LARP_LUMASHARPEN = '0.5'      # 0..3; $env:LARP_VIBRANCE = '0.2' # -1..1
 
 # -RrProbe (series-x-rrprobe.cmd): Ray Regeneration research run. The diagnostics exe (bin\larp-diag.exe)
