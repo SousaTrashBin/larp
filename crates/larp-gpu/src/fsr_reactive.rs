@@ -21,9 +21,10 @@
 //!   target.
 //!
 //! Opt-out: `LARP_FSR_REACTIVE=0`. Tuning: `LARP_FSR_REACTIVE_SCALE` (default
-//! `0.9`), `LARP_FSR_REACTIVE_CUTOFF` (default `0.2`),
+//! `0.8`), `LARP_FSR_REACTIVE_CUTOFF` (default `0.2`),
 //! `LARP_FSR_REACTIVE_BINARY` (default `0.9`), `LARP_FSR_REACTIVE_THRESHOLD`
-//! (default `1`), `LARP_FSR_REACTIVE_PROBE=1` (logs passes touching the
+//! (default `0`, continuous `0..1` mask for FSR 4 ML; set `1` for binary
+//! threshold), `LARP_FSR_REACTIVE_PROBE=1` (logs passes touching the
 //! upscaler colour target).
 
 use std::ffi::c_void;
@@ -103,10 +104,10 @@ fn config() -> &'static Config {
     static CONFIG: OnceLock<Config> = OnceLock::new();
     CONFIG.get_or_init(|| {
         let enabled = parse_bool(std::env::var("LARP_FSR_REACTIVE").ok().as_deref(), true);
-        let scale = parse_f32("LARP_FSR_REACTIVE_SCALE", 0.9, 0.0, 4.0);
+        let scale = parse_f32("LARP_FSR_REACTIVE_SCALE", 0.8, 0.0, 4.0);
         let cutoff = parse_f32("LARP_FSR_REACTIVE_CUTOFF", 0.2, 0.0, 1.0);
         let binary = parse_f32("LARP_FSR_REACTIVE_BINARY", 0.9, 0.0, 1.0);
-        let threshold = parse_bool(std::env::var("LARP_FSR_REACTIVE_THRESHOLD").ok().as_deref(), true);
+        let threshold = parse_bool(std::env::var("LARP_FSR_REACTIVE_THRESHOLD").ok().as_deref(), false);
         let before_hash = std::env::var("LARP_FSR_REACTIVE_BEFORE")
             .ok()
             .map(|s| s.trim().trim_start_matches("0x").to_ascii_lowercase())
