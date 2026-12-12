@@ -566,16 +566,29 @@ fn emit_is_finite_f32(s: &mut Shader, block: usize, f: V) -> V {
 /// Emits ray-validity checks in `block`: `tmin`, `origin`, and `direction` must be
 /// finite (not NaN/Inf) and `max(tmin, 0.0) <= tmax` (accepting `tmax = +Inf` and
 /// `tmin == tmax`, rejecting `tmax = NaN` or `tmax = -Inf`), returning `(valid, clamped_tmin)`.
+/// Compares the endpoint bits so the guard agrees with the range passed to TraceRayInline
+/// even when floating-point comparisons flush subnormals (#4550).
 fn emit_ray_valid(s: &mut Shader, block: usize, tmin: V, tmax: V, origin: [V; 3], direction: [V; 3]) -> (V, V) {
-    let zero = s.m.f32(0);
-    let t0 = s.op(block, "binary.f32", Attr::ReadNone, s.t.f32, 35, &[tmin, zero]);
-    // Ordered `<=`: rejects NaN / -Inf `tmax`, while preserving `+Inf` `tmax` and `tmin == tmax`.
-    let mut valid = s.m.cmp(block, pred::OLE, t0, tmax);
+    let zero_f = s.m.f32(0);
+    let zero_i = s.m.i32(0);
+    let inf_i = s.m.i32(f32::INFINITY.to_bits());
+    let neg_zero_i = s.m.i32((-0.0_f32).to_bits());
+    let t0 = s.op(block, "binary.f32", Attr::ReadNone, s.t.f32, 35, &[tmin, zero_f]);
+    let t0_bits = s.m.cast(block, Cast::Bitcast, t0, s.t.i32);
+    let t0_non_neg = s.m.cmp(block, pred::IULE, t0_bits, inf_i);
+    let t0_key = s.m.select(block, t0_non_neg, t0_bits, zero_i);
+    let clamped_tmin = s.m.cast(block, Cast::Bitcast, t0_key, s.t.f32);
+    let max_bits = s.m.cast(block, Cast::Bitcast, tmax, s.t.i32);
+    let max_is_neg_zero = s.m.cmp(block, pred::EQ, max_bits, neg_zero_i);
+    let max_key = s.m.select(block, max_is_neg_zero, zero_i, max_bits);
+    let in_order = s.m.cmp(block, pred::SLE, t0_key, max_key);
+    let ordered = s.m.cmp(block, pred::ORD, tmin, tmax);
+    let mut valid = s.m.bin(block, Bin::And, ordered, in_order);
     for &v in [tmin].iter().chain(&origin).chain(&direction) {
         let finite = emit_is_finite_f32(s, block, v);
         valid = s.m.bin(block, Bin::And, valid, finite);
     }
-    (valid, t0)
+    (valid, clamped_tmin)
 }
 
 #[cfg(test)]
