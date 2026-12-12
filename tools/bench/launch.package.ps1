@@ -205,7 +205,7 @@ if ($Ports) {
     $env:LARP_RT_FAST_TRACE = '1'         # GimzzyLarp: RT structures built for faster tracing (top levels, never-refitted bottom levels)
     $env:LARP_RT_STRUCT_CACHE = '1'       # GimzzyLarp: a reloaded RT structure with the same inputs reuses the built one ('verify' to check it)
     $env:LARP_DSTORAGE_PREFETCH_MB = '6144' # GimzzyLarp: 1st run records reads, later runs preload 6 GB of them into the file cache
-    # $env:LARP_ALIAS_SHARE = '1'         # OFF 2026-12-10: the water / grass hue. jaxe: alias pool copies share memory on 16 GB cards too (RX 9070 XT: -650 MB VRAM, -760 MB RAM)
+    $env:LARP_ALIAS_SHARE = '1'           # on by default in larp-gpu (safe with #6026 pooled RT discard->read clear; RX 9070 XT: -650 MB VRAM, -760 MB RAM)
     $env:LARP_STREAM_AUTO = '1'           # jaxe: streaming pool starts at the floor and grows only when full and the card has room
     $env:LARP_STREAM_FLOOR_MB = '3600'    # jaxe's floor for Series X files (2000 left ground and trees missing)
     $env:LARP_LOAD_RESET = '1'            # jaxe: frame reset 5 s after a load (cures post-load shadow/light flicker; one hitch)
