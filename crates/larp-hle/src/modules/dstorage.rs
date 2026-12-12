@@ -1914,10 +1914,104 @@ fn unpack(request: &Request, bc: u8, tables: Option<&Tables>, source: &[u8], out
 /// nothing says that is required.
 fn inflate(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
     let _zone = larp_tracy::zone!("dstorage: inflate");
-    stats::timed(Phase::Inflate, || inflate_into(source, out))
+    stats::timed(Phase::Inflate, || match inflate_backend() {
+        InflateBackend::ZlibRs => inflate_zlib_rs(source, out),
+        InflateBackend::Libdeflate => {
+            inflate_libdeflate(source, out).unwrap_or_else(|| inflate_zlib_rs(source, out))
+        }
+        InflateBackend::Check => inflate_check(source, out),
+    })
 }
 
-fn inflate_into(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
+#[derive(Clone, Copy, Debug)]
+enum InflateBackend {
+    ZlibRs,
+    Libdeflate,
+    Check,
+}
+
+fn inflate_backend() -> InflateBackend {
+    static BACKEND: OnceLock<InflateBackend> = OnceLock::new();
+    *BACKEND.get_or_init(|| {
+        let choice = std::env::var("LARP_INFLATE").ok();
+        let backend = match choice.as_deref().map(str::trim) {
+            None | Some("" | "zlib-rs") => InflateBackend::ZlibRs,
+            Some("libdeflate") => InflateBackend::Libdeflate,
+            Some("check") => InflateBackend::Check,
+            Some(other) => {
+                tracing::warn!(
+                    value = other,
+                    "dstorage: unknown LARP_INFLATE value; using zlib-rs"
+                );
+                InflateBackend::ZlibRs
+            }
+        };
+        tracing::info!(?backend, "dstorage: zlib backend");
+        backend
+    })
+}
+
+// From dasidk/bandaid 1.0.7: retain one whole-buffer decompressor per worker.
+fn inflate_libdeflate(source: &[u8], out: &mut [u8]) -> Option<Result<usize, HRESULT>> {
+    thread_local! {
+        static DECODER: Option<std::cell::RefCell<larp_deflate::Decompressor>> =
+            larp_deflate::Decompressor::new().map(std::cell::RefCell::new);
+    }
+    DECODER.with(|decoder| {
+        let Some(decoder) = decoder else {
+            static WARNED: AtomicBool = AtomicBool::new(false);
+            if !WARNED.swap(true, Ordering::Relaxed) {
+                tracing::warn!("dstorage: libdeflate unavailable; using zlib-rs");
+            }
+            return None;
+        };
+        Some(decoder.borrow_mut().zlib(source, out).map_err(|status| {
+            tracing::debug!(status, "dstorage: zlib stream (libdeflate)");
+            INVALID_DATA
+        }))
+    })
+}
+
+/// Keep the reference result and compare the alternate backend in scratch.
+fn inflate_check(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
+    static CHECKED: AtomicU64 = AtomicU64::new(0);
+    static MISMATCHES: AtomicU64 = AtomicU64::new(0);
+    let reference = inflate_zlib_rs(source, out);
+    let mut scratch = Vec::new();
+    if scratch.try_reserve_exact(out.len()).is_err() {
+        tracing::warn!(
+            bytes = out.len(),
+            "dstorage: out of memory comparing zlib backends"
+        );
+        return reference;
+    }
+    scratch.resize(out.len(), 0);
+    if let Some(candidate) = inflate_libdeflate(source, &mut scratch) {
+        let different =
+            reference != candidate || reference.is_ok_and(|len| out[..len] != scratch[..len]);
+        if different {
+            let mismatches = MISMATCHES.fetch_add(1, Ordering::Relaxed) + 1;
+            if mismatches.is_power_of_two() {
+                tracing::warn!(
+                    mismatches,
+                    ?reference,
+                    ?candidate,
+                    input_bytes = source.len(),
+                    output_capacity = out.len(),
+                    "dstorage: zlib backends disagree"
+                );
+            }
+        }
+        let checked = CHECKED.fetch_add(1, Ordering::Relaxed) + 1;
+        if checked == 1 || checked.is_multiple_of(1024) {
+            let mismatches = MISMATCHES.load(Ordering::Relaxed);
+            tracing::info!(checked, mismatches, "dstorage: zlib backend comparison");
+        }
+    }
+    reference
+}
+
+fn inflate_zlib_rs(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
     thread_local! {
         static INFLATE: std::cell::RefCell<zlib_rs::Inflate> =
             std::cell::RefCell::new(zlib_rs::Inflate::new(true, 15));
@@ -1959,6 +2053,71 @@ fn inflate_into(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
             }
         }
     })
+}
+
+#[cfg(test)]
+mod inflate_tests {
+    use super::{INVALID_DATA, inflate_check, inflate_libdeflate, inflate_zlib_rs};
+
+    const HELLO: &[u8] = &[
+        0x78, 0x9c, 0xcb, 0x48, 0xcd, 0xc9, 0xc9, 0x07, 0, 0x06, 0x2c, 0x02, 0x15,
+    ];
+    const EMPTY: &[u8] = &[0x78, 0x9c, 0x03, 0, 0, 0, 0, 0x01];
+
+    #[test]
+    fn zlib_backends_agree_on_stream_boundaries_and_errors() {
+        let with_trailer = [HELLO, &[0x55, 0xaa]].concat();
+        let mut bad_checksum = HELLO.to_vec();
+        *bad_checksum.last_mut().unwrap() ^= 1;
+        let cases = [
+            ("exact", HELLO, 5, Ok(b"hello".as_slice())),
+            ("short", HELLO, 8, Ok(b"hello".as_slice())),
+            (
+                "extra input",
+                with_trailer.as_slice(),
+                8,
+                Ok(b"hello".as_slice()),
+            ),
+            ("empty stream", EMPTY, 0, Ok(b"".as_slice())),
+            ("empty stream with space", EMPTY, 8, Ok(b"".as_slice())),
+            ("zero capacity", HELLO, 0, Err(INVALID_DATA)),
+            ("insufficient space", HELLO, 4, Err(INVALID_DATA)),
+            ("no input", &[][..], 8, Err(INVALID_DATA)),
+            ("bad header", &HELLO[1..], 8, Err(INVALID_DATA)),
+            ("truncated", &HELLO[..HELLO.len() - 1], 8, Err(INVALID_DATA)),
+            (
+                "bad checksum",
+                bad_checksum.as_slice(),
+                8,
+                Err(INVALID_DATA),
+            ),
+        ];
+
+        for (name, stream, capacity, expected) in cases {
+            let mut reference = vec![0xcc; capacity];
+            let mut candidate = reference.clone();
+            let mut checked = reference.clone();
+            let result = inflate_zlib_rs(stream, &mut reference);
+            assert_eq!(
+                result.map(|len| &reference[..len]),
+                expected,
+                "{name}: zlib-rs"
+            );
+
+            let result = inflate_libdeflate(stream, &mut candidate).expect("libdeflate available");
+            assert_eq!(
+                result.map(|len| &candidate[..len]),
+                expected,
+                "{name}: libdeflate"
+            );
+
+            let result = inflate_check(stream, &mut checked);
+            assert_eq!(result.map(|len| &checked[..len]), expected, "{name}: check");
+            if let Ok(len) = result {
+                assert_eq!(&checked[len..], &reference[len..], "{name}: output tail");
+            }
+        }
+    }
 }
 
 /// The BCPack format's constant tables, parsed once for the process. If

@@ -258,4 +258,13 @@
     // for the forms tried after this one.
     (0x7168_dd78_1ca7_efb9, Rule::WaveWide),
     (0xd2b1_69b8_2f67_ec5b, Rule::WaveWide),
+    // Deferred lighting pass that writes the lit picture (8 x 8 tile, one console wave). On a
+    // host of 32-lane waves each 8 x 4 half decides for the whole tile: flat unlit 8 x 4 blocks
+    // in the picture. From larp-dilih 1.2.3 via dasidk/bandaid 1.0.7.
+    (0xf0c9_1b4d_2578_f5bf, Rule::WaveWide),
+    // 64-lane trace pass of the ray-traced local shadows (CS_TraceShadowRays_ScreenSpaceOnlyFullRes).
+    // On a host of 32-lane waves each 8 x 4 half decides for the whole 8 x 8 tile: flat unlit
+    // 8 x 4 blocks in local lights' shadows with ray-traced local shadows above Low. From
+    // larp-dilih 1.2.3 via dasidk/bandaid 1.0.7.
+    (0xeb9a_057a_81d1_8c42, Rule::WaveWide),
 ]

@@ -2770,8 +2770,18 @@ pub fn set_host_amd(on: bool) {
     HOST_IS_AMD.store(on, std::sync::atomic::Ordering::Relaxed);
 }
 
+#[cfg(test)]
+thread_local! {
+    /// For tests on this thread: [`host_is_amd`] as given, whatever [`set_host_amd`] said.
+    pub(super) static TEST_HOST_AMD: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
 /// Whether the host GPU is AMD (`VendorId == 0x1002`).
 pub fn host_is_amd() -> bool {
+    #[cfg(test)]
+    if let Some(amd) = TEST_HOST_AMD.get() {
+        return amd;
+    }
     HOST_IS_AMD.load(std::sync::atomic::Ordering::Relaxed)
 }
 
@@ -10805,10 +10815,17 @@ impl<'a> Lower<'a> {
         // branch each on its own, and a group barrier in its region would wait for waves that
         // never enter it, as [`super::widen`] says)
         let wave = if self.x.native.wave64 { 64 } else { 32 };
+        // Not on an AMD host either: AMD's D3D12 shader compiler (amdxc64.dll) crashes on what
+        // the widening makes of such a program (an access violation while the pipeline is made,
+        // RX 9070 XT, compute program c1eee35dbc50a9ef; larp-amd #348), where the same program
+        // with the handle non-uniform compiles. The handle is each lane's own there, as on the
+        // other paths that do not widen. Confirmed in game on two RX 9070 XT (larp-amd #461);
+        // iceboerg00/larp-amd `9c7e9428` (pull request 419, DanOSG).
         let widenable = matches!(self.x.native.io, StageIo::Cs(cs) if cs.threads.iter().product::<u32>() <= wave)
             && !(self.x.native.wave64 && host_uses_wave32())
             && !LANE_PAIRS.get()
             && !LOCAL_WAVES.get()
+            && !host_is_amd()
             && self.whole_blocks().is_some();
         if !widenable || SPLIT_JOINS.get() {
             return Some(true);

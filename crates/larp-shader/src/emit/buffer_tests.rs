@@ -1505,6 +1505,18 @@ mod gpu {
         assert!(all_non_uniform(&handles), "{handles:?}");
     }
 
+    /// On an AMD host, a join after a per-lane skip is not widened (AMD's shader compiler
+    /// crashes on the widened form, larp-amd #348; iceboerg00/larp-amd `9c7e9428`). Each lane
+    /// keeps its own descriptor (non-uniform), and the program is still translated.
+    #[test]
+    fn a_join_on_an_amd_host_falls_back_to_non_uniform() {
+        let was = lower::TEST_HOST_AMD.replace(Some(true));
+        let (handles, widened) = handles_of(&per_lane_skip());
+        lower::TEST_HOST_AMD.set(was);
+        assert_eq!(widened, 0, "{handles:?}");
+        assert!(all_non_uniform(&handles), "{handles:?}");
+    }
+
     /// The same join after a branch on SCC of a scalar compare: the whole wave goes one way;
     /// uniform, nothing asked.
     #[test]

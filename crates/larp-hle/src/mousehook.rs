@@ -67,8 +67,114 @@ static CAM_DX: AtomicI32 = AtomicI32::new(0);
 static CAM_DY: AtomicI32 = AtomicI32::new(0);
 /// When the title last asked for the camera (µs since [`START`]; 0: never).
 static LAST_LOOK_US: AtomicU64 = AtomicU64::new(0);
-/// `(block, when, dx, dy)` of the last hand-out, for the second camera.
-static BLEND_LATCH: Mutex<(usize, u64, i32, i32)> = Mutex::new((0, 0, 0, 0));
+/// The last hand-out (for the second camera) and the anti-judder filter's
+/// carry.
+static BLEND_LATCH: Mutex<Latch> = Mutex::new(Latch {
+    block: 0,
+    us: 0,
+    dx: 0.0,
+    dy: 0.0,
+    smoother: Smoother { rem: [0.0; 2], prev: [0.0; 2] },
+});
+
+struct Latch {
+    block: usize,
+    us: u64,
+    dx: f32,
+    dy: f32,
+    smoother: Smoother,
+}
+
+/// `LARP_MOUSE_SMOOTH`: `auto` (the default), `off` (or `0`: the raw counts
+/// each hand-out), or a fixed share between 0.35 and 1.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Smooth {
+    Off,
+    Auto,
+    Fixed(f32),
+}
+
+impl Smooth {
+    fn parse(value: Option<&str>) -> Smooth {
+        match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+            None | Some("" | "auto" | "on" | "1") => Smooth::Auto,
+            Some("0" | "off" | "false" | "no" | "raw") => Smooth::Off,
+            Some(v) => match v.parse::<f32>() {
+                Ok(a) if a.is_finite() && (0.35..1.0).contains(&a) => Smooth::Fixed(a),
+                Ok(a) if a.is_finite() && (0.999..=1.0).contains(&a) => Smooth::Off,
+                _ => Smooth::Auto,
+            },
+        }
+    }
+}
+
+static SMOOTH: LazyLock<Smooth> = LazyLock::new(|| Smooth::parse(std::env::var("LARP_MOUSE_SMOOTH").ok().as_deref()));
+
+/// The mouse's anti-judder (`LARP_MOUSE_SMOOTH`, on: `auto`), from
+/// LarpCeption's `mousehook.rs` as rickestrickster ported it to LARP-RR
+/// (a022f9538, GPL-3.0-or-later). A slow pan gives the camera a whole number
+/// of counts per hand-out, 0, 1 or 2 by turns, and the frames' intervals
+/// vary: the view steps. Each hand-out gives a share of the counts so far
+/// (0.78 below 350 counts a second, rising to all of them at 900) and
+/// carries the rest to the next, so over a pan the camera turns by exactly
+/// the counts the mouse moved (nothing is lost or added); a reversal, a fast
+/// flick and the tail when the mouse stops are given whole at once.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Smoother {
+    /// Per axis: the counts carried, and what the last hand-out gave.
+    rem: [f32; 2],
+    prev: [f32; 2],
+}
+
+impl Smoother {
+    fn clear(&mut self) {
+        *self = Smoother::default();
+    }
+
+    /// The share of the counts to give now.
+    fn share(mode: Smooth, raw: f32, total: f32, prev: f32, speed: f32) -> f32 {
+        match mode {
+            Smooth::Off => 1.0,
+            // A reversal: at once.
+            _ if (raw != 0.0 && raw * prev < 0.0) || total * prev < 0.0 => 1.0,
+            // The mouse stopped: the tail, at once when it is under a count.
+            _ if raw == 0.0 => {
+                if total.abs() < 0.35 {
+                    1.0
+                } else {
+                    0.85
+                }
+            }
+            Smooth::Fixed(a) => a,
+            Smooth::Auto => {
+                const LOW: f32 = 350.0;
+                const HIGH: f32 = 900.0;
+                const BASE: f32 = 0.78;
+                BASE + (1.0 - BASE) * ((speed - LOW) / (HIGH - LOW)).clamp(0.0, 1.0)
+            }
+        }
+    }
+
+    /// The counts to give the camera for `raw` counts over `dt_us`.
+    fn step(&mut self, mode: Smooth, raw: [i32; 2], dt_us: u64) -> [f32; 2] {
+        let raw = raw.map(|r| r as f32);
+        let dt = dt_us.clamp(1_000, 100_000) as f32 * 1e-6;
+        let speed = raw[0].hypot(raw[1]) / dt;
+        let mut out = [0.0; 2];
+        for i in 0..2 {
+            let total = self.rem[i] + raw[i];
+            if total == 0.0 {
+                (self.rem[i], self.prev[i]) = (0.0, 0.0);
+                continue;
+            }
+            let give = total * Smoother::share(mode, raw[i], total, self.prev[i], speed);
+            self.rem[i] = if (total - give).abs() < 1e-4 { 0.0 } else { total - give };
+            self.prev[i] = give;
+            out[i] = give;
+        }
+        out
+    }
+}
 static START: LazyLock<Instant> = LazyLock::new(Instant::now);
 
 fn parse_direct_camera(value: Option<&str>) -> bool {
@@ -158,6 +264,7 @@ pub fn add_motion(dx: i32, dy: i32) {
 pub fn clear_motion() {
     CAM_DX.store(0, Ordering::Relaxed);
     CAM_DY.store(0, Ordering::Relaxed);
+    BLEND_LATCH.lock().unwrap_or_else(|e| e.into_inner()).smoother.clear();
 }
 
 /// Whether the title called `look_pull` recently, independent of `right_stick_mouse_active`.
@@ -182,18 +289,23 @@ pub fn camera_live() -> bool {
 /// The motion since the last hand-out; repeated for the second camera that
 /// asks within [`BLEND_US`]. Motion gathered while the camera was not asked
 /// for (menus, the map) is dropped, so the view does not jump afterwards.
-fn take_motion(block: usize) -> (i32, i32) {
+fn take_motion(block: usize) -> (f32, f32) {
     let now = now_us();
     let last = LAST_LOOK_US.swap(now, Ordering::Relaxed);
     let mut latch = BLEND_LATCH.lock().unwrap_or_else(|e| e.into_inner());
-    let (last_block, last_us, last_dx, last_dy) = *latch;
-    if block != last_block && last_block != 0 && now.saturating_sub(last_us) < BLEND_US {
-        return (last_dx, last_dy);
+    if block != latch.block && latch.block != 0 && now.saturating_sub(latch.us) < BLEND_US {
+        return (latch.dx, latch.dy);
     }
     let dx = CAM_DX.swap(0, Ordering::AcqRel);
     let dy = CAM_DY.swap(0, Ordering::AcqRel);
-    let (dx, dy) = if last == 0 || now.saturating_sub(last) >= LIVE_US { (0, 0) } else { (dx, dy) };
-    *latch = (block, now, dx, dy);
+    let stale = last == 0 || now.saturating_sub(last) >= LIVE_US;
+    let [dx, dy] = if stale {
+        latch.smoother.clear();
+        [0.0, 0.0]
+    } else {
+        latch.smoother.step(*SMOOTH, [dx, dy], now.saturating_sub(last))
+    };
+    (latch.block, latch.us, latch.dx, latch.dy) = (block, now, dx, dy);
     (dx, dy)
 }
 
@@ -226,7 +338,7 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
         return;
     }
     let (dx, dy) = take_motion(block as usize);
-    if dx == 0 && dy == 0 {
+    if dx == 0.0 && dy == 0.0 {
         return;
     }
     let _ = std::panic::catch_unwind(|| {
@@ -242,8 +354,8 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
             let sy = if zoom_y.is_finite() && (0.02..=2.0).contains(&zoom_y) { zoom_y } else { 1.0 };
             // Z up, right handed: the mouse right (+dx) turns clockwise
             // (-heading), the mouse up (-dy) raises the pitch.
-            let dh = -(dx as f32) * sens * sx;
-            let dp = if invert_y { dy as f32 } else { -(dy as f32) } * sens * sy;
+            let dh = -dx * sens * sx;
+            let dp = if invert_y { dy } else { -dy } * sens * sy;
             let heading_ptr = (block as *mut u8).cast::<f32>();
             let pitch_ptr = (block as *mut u8).add(0x04).cast::<f32>();
             let cur_h = heading_ptr.read_unaligned();
@@ -424,7 +536,54 @@ pub unsafe fn install(base: usize) {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_direct_camera;
+    use super::{Smooth, Smoother, parse_direct_camera};
+
+    #[test]
+    fn the_smoothing_switch_reads_its_values() {
+        assert_eq!(Smooth::parse(None), Smooth::Auto);
+        assert_eq!(Smooth::parse(Some(" AUTO ")), Smooth::Auto);
+        assert_eq!(Smooth::parse(Some("off")), Smooth::Off);
+        assert_eq!(Smooth::parse(Some("0")), Smooth::Off);
+        assert_eq!(Smooth::parse(Some("1.0")), Smooth::Off);
+        assert_eq!(Smooth::parse(Some("0.5")), Smooth::Fixed(0.5));
+        assert_eq!(Smooth::parse(Some("0.1")), Smooth::Auto);
+    }
+
+    /// A slow pan of uneven counts comes out even, and over the pan and its
+    /// stop the camera gets exactly the counts the mouse moved.
+    #[test]
+    fn a_slow_pan_is_evened_and_nothing_is_lost() {
+        let mut s = Smoother::default();
+        let raw = [1, 0, 2, 1, 0, 2, 1, 1, 0, 2];
+        let mut given = 0.0f32;
+        let mut out = Vec::new();
+        for &r in &raw {
+            let [x, _] = s.step(Smooth::Auto, [r, 0], 16_000);
+            given += x;
+            out.push(x);
+        }
+        for _ in 0..40 {
+            given += s.step(Smooth::Auto, [0, 0], 16_000)[0];
+        }
+        assert!((given - raw.iter().sum::<i32>() as f32).abs() < 1e-3, "{given}");
+        assert_eq!(s, Smoother::default());
+        // No hand-out during the pan is 0 (the raw counts were, three times).
+        assert!(out.iter().all(|&x| x > 0.0), "{out:?}");
+    }
+
+    /// A reversal and a fast flick are given whole at once; off gives the raw
+    /// counts.
+    #[test]
+    fn reversals_and_flicks_are_at_once() {
+        let mut s = Smoother::default();
+        s.step(Smooth::Auto, [3, 0], 16_000);
+        let [x, _] = s.step(Smooth::Auto, [-2, 0], 16_000);
+        assert!(x < 0.0 && (x - (-2.0 + 3.0 * 0.22)).abs() < 0.05, "{x}");
+        let mut s = Smoother::default();
+        assert_eq!(s.step(Smooth::Auto, [40, -30], 16_000), [40.0, -30.0]);
+        let mut s = Smoother::default();
+        assert_eq!(s.step(Smooth::Off, [1, 2], 16_000), [1.0, 2.0]);
+    }
 
     #[test]
     fn direct_camera_defaults_on_with_stick_opt_out() {

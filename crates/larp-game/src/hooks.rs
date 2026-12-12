@@ -1420,6 +1420,12 @@ pub struct Hooks {
     pub speech: Option<Speech>,
     pub audio_mix_unlock: Option<AudioMixUnlock>,
     pub first_person: Option<FirstPerson>,
+    /// The jump to where the title turns the last frame's camera towards this one when the turn between them is
+    /// above a rate (about 330 degrees a second) times the frame's time. The motion vectors come from that clamped
+    /// camera, so a fast turn gave the upscaler and frame generation vectors far too short (ghosting, characters
+    /// breaking up). Made nops, so fast turns keep their whole motion (`apps/larp` `hooks.rs` `turn_limit`).
+    /// Re-implemented from larpcity/larp #3362.
+    pub turn_limit: Option<Load>,
     pub world: Option<WorldNatives>,
     /// Offsets in the image of `mov r8d, 10h` (`41 B8 10 00 00 00`), the
     /// alignment each function that uploads a constant buffer passes to
@@ -2292,6 +2298,8 @@ const HOOKS: &[Hooks] = &[Hooks {
         fov_mult_at: 0x4464,
         zoom_x_at: 0x1B20,
     }),
+    // ja +326h made nops: fast turns keep their whole motion vectors.
+    turn_limit: Some(Load { rva: 0x87_52D4, old: &[0x0F, 0x87, 0x26, 0x03, 0, 0], new: &[0x90; 6] }),
     world: Some(WorldNatives {
         set_weather_type: Native { rva: 0x3E9_20D0, hash: 0x01F6_A4A5_A6E8_B0E5 },
         clear_override_weather: Native { rva: 0x3E8_30B0, hash: 0x9001_C33C_7F5C_670E },
