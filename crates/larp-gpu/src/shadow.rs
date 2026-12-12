@@ -2252,12 +2252,32 @@ impl Shadow {
     /// with `LARP_COPY_SLAB=1` placed in a shared heap and not zeroed: title
     /// memory's bytes `[0, len)` go up before its first read, see `lookup`,
     /// which makes a committed one, zeroed, where no upload memory could be
-    /// made for that: `committed`); counted apart from the copies of memory
-    /// the GPU owns.
+    /// made for that: `committed`); otherwise placed in a shared `ownedslab`
+    /// heap (freshly zeroed) for copies up to 1 MiB, else committed; counted
+    /// apart from the copies of memory the GPU owns.
     fn uploaded_copy(object: Arc<crate::bufobj::Object>, committed: bool) -> Option<Shadow> {
         let (start, len) = (object.start as u64, object.len as u64);
         let size = len.next_multiple_of(1 << 16);
-        let buffer = if committed { host()?.uav_buffer(crate::hostmem::Pool::Copies, size)? } else { host()?.uav_buffer_copy(size)? };
+        let host = host()?;
+        let mut slab = None;
+        let buffer = if !committed && crate::copyslab::on() {
+            crate::copyslab::buffer(&host.device, size).inspect(|b| {
+                crate::made::at("card buffer", size);
+                crate::host::note_buffer("unordered access, in a shared heap", b, size);
+            })
+        } else {
+            None
+        }
+        .or_else(|| {
+            let (heap, offset, placed) = crate::ownedslab::place(size)?;
+            let buffer = host
+                .uav_buffer_from(&heap, offset, size)
+                .filter(|buffer| crate::poolheap::hold(buffer, &heap))?;
+            crate::host::note_buffer("unordered access", &buffer, size);
+            slab = Some(placed);
+            Some(buffer)
+        })
+        .or_else(|| host.uav_buffer(crate::hostmem::Pool::Copies, size))?;
         crate::host::name(&buffer, || format!("buffer object {start:#x}+{len:#x}, uploaded"));
         // SAFETY: a live buffer.
         let gpu = unsafe { buffer.GetGPUVirtualAddress() };
@@ -2265,6 +2285,7 @@ impl Shadow {
         *shadow.watched.get_mut() = NOT_WATCHED;
         shadow.owned = true;
         shadow.uploaded = Some(object);
+        shadow.slab = slab;
         UPLOADED_LIVE[0].fetch_add(1, Ordering::Relaxed);
         UPLOADED_LIVE[1].fetch_add(size, Ordering::Relaxed);
         Some(shadow)
