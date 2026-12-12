@@ -829,6 +829,36 @@ impl Module {
         }
     }
 
+    /// Extracts the `u32` value of a 32-bit integer constant `v`.
+    pub(crate) fn i32_k(&self, v: V) -> Option<u32> {
+        match v {
+            V::Const(i) => {
+                let (ty, c) = &self.consts[i as usize];
+                match (&self.types[ty.0 as usize], c) {
+                    (TypeDef::Int(32), Const::Int(x)) => Some(*x as u32),
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// Takes `block`'s terminator, so that it can end otherwise, and makes
+    /// every phi that came from `block` come from `to` (the block that now
+    /// leads where `block` led).
+    pub(crate) fn reroute(&mut self, block: usize, to: usize) -> Option<Term> {
+        for inst in &mut self.insts {
+            if let Op::Phi(inc) = &mut inst.op {
+                for (_, blk) in inc {
+                    if *blk == block {
+                        *blk = to;
+                    }
+                }
+            }
+        }
+        self.blocks[block].term.take()
+    }
+
     pub fn md_str(&mut self, s: &str) -> Md {
         self.mds.push(MdDef::Str(s.into()));
         Md(self.mds.len() as u32 - 1)
