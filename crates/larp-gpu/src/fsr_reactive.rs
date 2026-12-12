@@ -104,7 +104,7 @@ fn config() -> &'static Config {
     static CONFIG: OnceLock<Config> = OnceLock::new();
     CONFIG.get_or_init(|| {
         let enabled = parse_bool(std::env::var("LARP_FSR_REACTIVE").ok().as_deref(), true);
-        let scale = parse_f32("LARP_FSR_REACTIVE_SCALE", 0.8, 0.0, 4.0);
+        let scale = parse_f32("LARP_FSR_REACTIVE_SCALE", 0.4, 0.0, 4.0);
         let cutoff = parse_f32("LARP_FSR_REACTIVE_CUTOFF", 0.2, 0.0, 1.0);
         let binary = parse_f32("LARP_FSR_REACTIVE_BINARY", 0.9, 0.0, 1.0);
         let threshold = parse_bool(std::env::var("LARP_FSR_REACTIVE_THRESHOLD").ok().as_deref(), false);

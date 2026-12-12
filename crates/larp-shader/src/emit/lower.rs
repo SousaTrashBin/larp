@@ -3845,7 +3845,7 @@ impl<'a> Lower<'a> {
         let mut no_barrier = HashSet::new();
         let mut mesh_plan = None;
         if let StageIo::Ms(ms) = &x.native.io {
-            if mesh_wave32() {
+            if mesh_wave32() && !x.native.wave64 {
                 s.wave_size = Some(32);
             }
             // The console uses a scalar allocation request. Restrict exact counts

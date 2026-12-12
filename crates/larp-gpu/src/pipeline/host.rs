@@ -962,9 +962,12 @@ impl HostPipeline {
             let additive = rt0.BlendOp == D3D12_BLEND_OP_ADD
                 && rt0.SrcBlend == D3D12_BLEND_ONE
                 && rt0.DestBlend == D3D12_BLEND_ONE;
-            let depth_write = g.depth.DepthEnable.as_bool()
-                && g.depth.DepthWriteMask == D3D12_DEPTH_WRITE_MASK_ALL;
-            blend_on && !additive && !depth_write
+            // Only depth-tested transparent world passes (DepthEnable && !DepthWrite).
+            // Fullscreen depth-disabled alpha passes (e.g. deferred/sky/lighting blends)
+            // run before world transparency and must not trigger pre-alpha capture early.
+            let depth_test_only = g.depth.DepthEnable.as_bool()
+                && g.depth.DepthWriteMask == D3D12_DEPTH_WRITE_MASK_ZERO;
+            blend_on && !additive && depth_test_only
         };
         if mesh.is_some() {
             // "triangles": the stream names its topology (`mesh_pipeline`).
