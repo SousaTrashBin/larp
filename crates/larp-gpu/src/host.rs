@@ -11285,7 +11285,7 @@ fn copy_on_graphics() -> bool {
     fn execute_scoped(&self, queue: usize, lists: &[Option<ID3D12CommandList>], scopes: &scopes::Scopes, base: usize) {
         scopes.execute(lists, base, |call| {
             // SAFETY: closed lists and our queue.
-            self.with_queue(queue, |q| unsafe { q.ExecuteCommandLists(call) });
+            unsafe { self.queues[queue].ExecuteCommandLists(call) };
         });
     }
 
