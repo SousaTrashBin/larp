@@ -16,12 +16,12 @@
 use std::sync::atomic::{AtomicU32, Ordering};
 
 /// The version of the runtime in `D3D12\` (`D3D12_SDK_VERSION` of package
-/// 1.620.2), or what [`choose`] puts in its place before Direct3D 12 is
+/// 1.621.0), or what [`choose`] puts in its place before Direct3D 12 is
 /// loaded. (An atomic: the same bytes as a `u32`, in memory that can be
 /// written.)
 #[unsafe(no_mangle)]
 #[used]
-pub static D3D12SDKVersion: AtomicU32 = AtomicU32::new(620);
+pub static D3D12SDKVersion: AtomicU32 = AtomicU32::new(621);
 
 /// Windows reads [`D3D12SDKVersion`] when `d3d12.dll` is loaded; `build.rs`
 /// has that load wait for its first use, so this, first thing in `main`,
