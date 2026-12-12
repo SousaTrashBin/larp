@@ -136,6 +136,7 @@ $env:LARP_CLASSIFY_UINT = '0'       # TEST (character trails, upstream #2908): s
 # v1.2.4 / v1.3.0 opt-in ports:
 # $env:LARP_MESH_EXACT = '1'         # commented out for RDNA 4 (jaxe: caused under-bridge shadow flicker on RX 9070 XT; mainly needed for RX 6000 / gun-shop crashes)
 $env:LARP_MESH_WAVE32 = '1'          # native SM 6.6 [WaveSize(32)] on mesh shaders (lifts RDNA 4 .gs occupancy 74.6% -> 93.2% at >=9/16)
+$env:LARP_COPY_ON_GRAPHICS = '1'     # route host buffer/piece copies onto GRAPHICS queue (eliminates cross-queue SDMA/WDDM fence waits)
 $env:LARP_F16_NATIVE = 'hw-rne'      # native SM 6.2 fptrunc + exact RNE fixup (jaxe port; shader-cache change; can also A/B 'hw')
 $env:LARP_DOF = 'off'                # zero-cost Depth of Field removal (jaxe port; only 23 shaders retranslate)
 $env:LARP_TIMER_RES_US = '500'       # 0.5 ms Windows timer tick via NtSetTimerResolution (jaxe port)

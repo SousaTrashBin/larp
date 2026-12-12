@@ -8372,7 +8372,9 @@ impl Host {
         if total > 0 {
             if !pieces.is_empty() {
                 crate::sparse::send(self);
-                self.copies_behind_tiles();
+                if !Self::copy_on_graphics() {
+                    self.copies_behind_tiles();
+                }
             }
             let mut copies: Vec<CopyRef<'_>> = Vec::with_capacity(total);
             for c in &pieces {
@@ -8585,7 +8587,23 @@ impl Host {
         }
     }
 
-    /// Ahead of submission `number`'s lists, under the submission lock:
+    /// Whether `LARP_COPY_ON_GRAPHICS=1` routes host buffer/piece uploads directly
+/// onto `queues[GRAPHICS]` instead of the separate SDMA `copy_queue`, eliminating
+/// cross-queue WDDM fence waits (`behind_copies`).
+fn copy_on_graphics() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_COPY_ON_GRAPHICS").is_ok_and(|v| {
+            matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes")
+        });
+        if on {
+            tracing::info!("LARP_COPY_ON_GRAPHICS=1: routing host buffer/piece copies onto GRAPHICS queue");
+        }
+        on
+    })
+}
+
+/// Ahead of submission `number`'s lists, under the submission lock:
     /// `copies` go to the copy queue in the order given, which is the order
     /// their bytes were taken ([`copy_runs`]: a copy all of whose bytes
     /// later ones write is left out; each run is a list of its own and an
@@ -8641,6 +8659,39 @@ impl Host {
                 local[2 * c.class as usize + 1] += len;
             });
         };
+        if Self::copy_on_graphics() {
+            self.graphics_send(crate::queues::SEND_READBACK, |_| false);
+            let mut total_local = [0u64; 2 * COPY_CLASSES];
+            for r_idx in 0..count {
+                let Some((lease, list)) = self.small_list() else {
+                    fail(format_args!("no host list for graphics-queue copies"));
+                };
+                crate::cardzones::layer(&list, true, "layer: copies on graphics");
+                // SAFETY: `list` is open on the direct-queue small-list pool; buffers stay
+                // live until `number` finishes; running copies directly on `GRAPHICS` avoids
+                // cross-queue SDMA/WDDM fence waits (`behind_copies`).
+                let sent = unsafe {
+                    crate::submitzones::host(|| -> windows::core::Result<()> {
+                        emit_run(&list, r_idx, &mut total_local);
+                        crate::cardzones::layer_close(&list);
+                        list.Close()?;
+                        self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
+                        Ok(())
+                    })
+                };
+                if let Err(e) = sent {
+                    fail(format_args!("copies could not be sent on the graphics queue ({e})"));
+                }
+                self.card_sent(crate::queues::GRAPHICS);
+                keep_small(number, (lease, list), Vec::new());
+            }
+            for (idx, val) in total_local.into_iter().enumerate() {
+                if val != 0 {
+                    COPY_COUNTS[idx].fetch_add(val, Ordering::Relaxed);
+                }
+            }
+            return;
+        }
         let mut first_list: Option<Small> = None;
         // Enhanced GLOBAL barriers on D3D12_COMMAND_LIST_TYPE_COPY (AMD SDMA)
         // can trigger 0x887A0006 device hangs on AMD Windows drivers; order
