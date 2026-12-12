@@ -193,3 +193,66 @@ pub(crate) fn host<R>(f: impl FnOnce() -> R) -> R {
     let _host = within(Kind::Host);
     f()
 }
+
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// Parts of the `texture_send` stage timed with `LARP_CARD_TIMES`.
+pub(crate) const TEXTURE_MIPS: usize = 0;
+pub(crate) const TEXTURE_DRAIN: usize = 1;
+pub(crate) const TEXTURE_DUE: usize = 2;
+pub(crate) const TEXTURE_LINGERED: usize = 3;
+pub(crate) const TEXTURE_LOOK: usize = 4;
+pub(crate) const TEXTURE_MIPS_AHEAD: usize = 5;
+pub(crate) const TEXTURE_MIPS_RECORD: usize = 6;
+pub(crate) const TEXTURE_MIPS_DROP: usize = 7;
+pub(crate) const TEXTURE_MIPS_REMAKE: usize = 8;
+pub(crate) const TEXTURE_MIPS_EXECUTE: usize = 9;
+pub(crate) const TEXTURE_MIPS_PLAN: usize = 10;
+const TEXTURE_PARTS: usize = 11;
+
+pub(crate) static MIPS_COPIES: AtomicU64 = AtomicU64::new(0);
+pub(crate) static MIPS_CARD_COPIES: AtomicU64 = AtomicU64::new(0);
+pub(crate) static MIPS_AHEAD_COPIES: AtomicU64 = AtomicU64::new(0);
+pub(crate) static MIPS_MADE: AtomicU64 = AtomicU64::new(0);
+pub(crate) static DRAIN_MADE: AtomicU64 = AtomicU64::new(0);
+pub(crate) static DRAIN_COPIES: AtomicU64 = AtomicU64::new(0);
+pub(crate) static DRAIN_LINGER: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+pub(crate) static DRAIN_MIRRORS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+pub(crate) static DRAIN_MIRRORS_WAITED: AtomicU64 = AtomicU64::new(0);
+static TEXTURE_US: [AtomicU64; TEXTURE_PARTS] = [const { AtomicU64::new(0) }; TEXTURE_PARTS];
+
+pub(crate) fn texture_part(part: usize, since: std::time::Instant) {
+    if crate::cardzones::times() && part < TEXTURE_PARTS {
+        TEXTURE_US[part].fetch_add(since.elapsed().as_micros() as u64, Ordering::Relaxed);
+    }
+}
+
+pub(crate) fn report_texture(frames: f64) {
+    let t: [f64; TEXTURE_PARTS] =
+        std::array::from_fn(|i| TEXTURE_US[i].swap(0, Ordering::Relaxed) as f64 / 1e3 / frames);
+    tracing::info!(
+        "texture_send by part (LARP_CARD_TIMES), ms per frame: mips {:.2} (look {:.2}, ahead {:.2}, record {:.2} [plan {:.2}, {:.1} made, exec {:.2}, {:.0} copies, {:.0} card, {:.0} recorded ahead], drop {:.2}, remake {:.2}), drain {:.2} ({:.1} made, {:.0} copies; {:.0} linger {:.2} ms; {:.0} mirrors {:.2} ms, waited {:.2} ms), due {:.2}, lingered {:.2}",
+        t[TEXTURE_MIPS],
+        t[TEXTURE_LOOK],
+        t[TEXTURE_MIPS_AHEAD],
+        t[TEXTURE_MIPS_RECORD],
+        t[TEXTURE_MIPS_PLAN],
+        MIPS_MADE.swap(0, Ordering::Relaxed) as f64 / frames,
+        t[TEXTURE_MIPS_EXECUTE],
+        MIPS_COPIES.swap(0, Ordering::Relaxed) as f64 / frames,
+        MIPS_CARD_COPIES.swap(0, Ordering::Relaxed) as f64 / frames,
+        MIPS_AHEAD_COPIES.swap(0, Ordering::Relaxed) as f64 / frames,
+        t[TEXTURE_MIPS_DROP],
+        t[TEXTURE_MIPS_REMAKE],
+        t[TEXTURE_DRAIN],
+        DRAIN_MADE.swap(0, Ordering::Relaxed) as f64 / frames,
+        DRAIN_COPIES.swap(0, Ordering::Relaxed) as f64 / frames,
+        DRAIN_LINGER[0].swap(0, Ordering::Relaxed) as f64 / frames,
+        DRAIN_LINGER[1].swap(0, Ordering::Relaxed) as f64 / 1e3 / frames,
+        DRAIN_MIRRORS[0].swap(0, Ordering::Relaxed) as f64 / frames,
+        DRAIN_MIRRORS[1].swap(0, Ordering::Relaxed) as f64 / 1e3 / frames,
+        DRAIN_MIRRORS_WAITED.swap(0, Ordering::Relaxed) as f64 / 1e3 / frames,
+        t[TEXTURE_DUE],
+        t[TEXTURE_LINGERED]
+    );
+}

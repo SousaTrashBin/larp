@@ -23,6 +23,7 @@ mod ags;
 mod allocators;
 mod askwhy;
 mod texheap;
+mod workers;
 mod barriers;
 mod byteviews;
 mod pix;

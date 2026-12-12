@@ -556,8 +556,13 @@ static OPS: Mutex<Vec<Op>> = Mutex::new(Vec::new());
 fn queue(ops: impl IntoIterator<Item = Op>) {
     let mut queued = OPS.lock().unwrap_or_else(|e| e.into_inner());
     queued.extend(ops);
-    if !queued.is_empty() {
+    let non_empty = !queued.is_empty();
+    if non_empty {
         HAS_OPS.store(true, std::sync::atomic::Ordering::Release);
+    }
+    drop(queued);
+    if non_empty {
+        crate::host::mip_ops_queued();
     }
 }
 
@@ -571,6 +576,39 @@ pub(crate) fn take() -> Vec<Op> {
     std::mem::take(&mut *queued)
 }
 
+/// The textures the first `most` of what waits name, left waiting: for the
+/// recorder to make before it takes them (`crate::host` `mip_recorder`).
+pub(crate) fn peek_textures(most: usize) -> Vec<Arc<Hosted>> {
+    if !HAS_OPS.load(std::sync::atomic::Ordering::Acquire) {
+        return Vec::new();
+    }
+    let queued = OPS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut textures = Vec::new();
+    for op in queued.iter().take(most) {
+        match op {
+            Op::Upload { into, .. } => textures.push(into.clone()),
+            Op::Copy { from, into, .. } => textures.extend([from.clone(), into.clone()]),
+            Op::Shows { hosted, .. } => textures.push(hosted.clone()),
+        }
+    }
+    textures
+}
+
+/// The first `most` of what waits, in order: the rest stays for the next
+/// take.
+pub(crate) fn take_some(most: usize) -> Vec<Op> {
+    if !HAS_OPS.load(std::sync::atomic::Ordering::Acquire) {
+        return Vec::new();
+    }
+    let mut queued = OPS.lock().unwrap_or_else(|e| e.into_inner());
+    let n = queued.len().min(most);
+    let out = queued.drain(..n).collect();
+    if queued.is_empty() {
+        HAS_OPS.store(false, std::sync::atomic::Ordering::Release);
+    }
+    out
+}
+
 /// Puts unprocessed ops back at the front of the queue in their original FIFO
 /// order, ahead of anything newly queued while a budgeted drain ran.
 pub(crate) fn requeue_front(mut rest: Vec<Op>) {
@@ -581,6 +619,8 @@ pub(crate) fn requeue_front(mut rest: Vec<Op>) {
     rest.append(&mut *queued);
     *queued = rest;
     HAS_OPS.store(true, std::sync::atomic::Ordering::Release);
+    drop(queued);
+    crate::host::mip_ops_queued();
 }
 
 /// Nudges the background mip-texture worker to pre-create `hosted` ahead of
@@ -622,6 +662,9 @@ fn open_change(store: &mut Store, r: &mut Record, first: u32, new: (u32, u32)) {
         Some((hosted, hashes)) => (Some(hosted), true, hashes),
         None => (shape.as_deref().and_then(Hosted::for_handle), false, None),
     };
+    if let (Some(hosted), false) = (&hosted, found) {
+        made_ahead(hosted);
+    }
     if shape.is_none() {
         premise(PLACE, || {
             format!(
@@ -1573,6 +1616,9 @@ fn detile(
         }
     }
     if !copies.is_empty() {
+        // Make the host texture here on the storage worker that detiled it,
+        // rather than on the submission thread in Host::mips_send.
+        let _ = hosted.texture(Maker::Thread);
         d.upload = Some(Op::Upload { into: hosted.clone(), buffer, copies });
         d.base = data.wrapping_sub(at as usize).cast_const();
     }
@@ -1727,6 +1773,8 @@ fn exchange(handle: u64, r: &Record, first: u32, shape: Arc<Shape>, hosted: Arc<
     if !queued.is_empty() {
         HAS_OPS.store(true, std::sync::atomic::Ordering::Release);
     }
+    drop(queued);
+    crate::host::mip_ops_queued();
 }
 
 /// A plain image of a texture's level ([`cpu_image`]: level 0;
@@ -2146,12 +2194,33 @@ pub(crate) fn drain_kept_now() -> u64 {
 }
 
 /// The store's look at the card's memory once a submission
-/// (`Host::mips_send`).
+/// (`Host::mips_send`), offloaded to a worker thread so dropping kept
+/// textures does not stall the submission thread.
 pub(crate) fn submission() {
     if KEPT_COUNT.load(Relaxed) == 0 || TRIM_FRAME.load(Relaxed) == crate::frame::current() {
         return;
     }
-    with_mips(|m| m.store.trim());
+    static TRIM_DUE: Mutex<bool> = Mutex::new(false);
+    static TRIM_TOLD: Condvar = Condvar::new();
+    static THREAD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let running = crate::workers::running(&THREAD, "larp-mip-trim", || {
+        loop {
+            {
+                let mut due = TRIM_DUE.lock().unwrap_or_else(|e| e.into_inner());
+                while !*due {
+                    due = TRIM_TOLD.wait(due).unwrap_or_else(|e| e.into_inner());
+                }
+                *due = false;
+            }
+            with_mips(|m| m.store.trim());
+        }
+    });
+    if running {
+        *TRIM_DUE.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        TRIM_TOLD.notify_one();
+    } else {
+        with_mips(|m| m.store.trim());
+    }
 }
 
 /// Diagnostics builds with `LARP_KEPT_CHECK=1` (read once): a change
@@ -2467,6 +2536,8 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
                 if !queued.is_empty() {
                     HAS_OPS.store(true, std::sync::atomic::Ordering::Release);
                 }
+                drop(queued);
+                crate::host::mip_ops_queued();
             }
         }
         handle
@@ -3253,19 +3324,56 @@ thread_local! {
         const { std::cell::RefCell::new(VecDeque::new()) };
 }
 
-/// The drain sent the uploads queued ahead of `handle`'s exchange
+/// The drain sent the uploads queued ahead of `handles`' exchanges
 /// (`Host::mips_send`, after its list is on the graphics queue): a loaded
 /// handle's levels are read on the card from here on ([`level_image`]),
 /// and its upload memory goes.
-pub(crate) fn sent(handle: u64) {
-    with_mips(|m| {
+///
+/// Where another thread holds the handles' lock, the handles wait for the
+/// next call that finds it free so the submission thread does not stall.
+pub(crate) fn sent(handles: impl IntoIterator<Item = u64>) {
+    let mut later = SENT_LATER.lock().unwrap_or_else(|e| e.into_inner());
+    later.extend(handles);
+    if later.is_empty() {
+        return;
+    }
+    let mut g = match MIPS.try_lock() {
+        Ok(g) => g,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => return,
+    };
+    let m = g.get_or_insert_with(Mips::default);
+    for handle in later.drain(..) {
         if let Ok(r) = record(m, handle)
             && let Some(l) = r.loaded.as_mut()
         {
             l.unsent = None;
             l.sent = true;
         }
-    });
+    }
+}
+
+/// Handles [`sent`] found the handles' lock taken for.
+static SENT_LATER: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+
+#[cfg(test)]
+#[test]
+fn handles_sent_while_the_lock_is_taken_wait_for_a_call_that_finds_it_free() {
+    let handle = u64::MAX - 0x5e47;
+    let waits = || SENT_LATER.lock().unwrap_or_else(|e| e.into_inner()).contains(&handle);
+    {
+        let _taken = MIPS.lock().unwrap_or_else(|e| e.into_inner());
+        sent([handle]);
+        assert!(waits());
+    }
+    for _ in 0..1000 {
+        sent([]);
+        if !waits() {
+            return;
+        }
+        std::thread::yield_now();
+    }
+    panic!("a waiting handle was not marked once the lock was free");
 }
 
 /// A reader's plain image of title level `level` of loaded handle
