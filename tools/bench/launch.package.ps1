@@ -103,8 +103,8 @@ $env:LARP_FSR_FG_SWAPCHAIN_VERSION = '4.0'  # 2026-12-10: AMD's 4.0 presenter = 
 # Intel XeSS (F10 upscaler; LARP_XESS_FG=2 for its frame generation): put Intel's libxess*.dll and libxell.dll in bin\xess.
 $xess = Join-Path $bin 'xess'
 if (Test-Path -LiteralPath (Join-Path $xess 'libxess.dll')) { $env:LARP_XESS_PATH = $xess }
-# A submission's lists sent in groups as each is prepared (about 0.5 ms earlier on the GPU).
-$env:LARP_SEND_AS_PREPARED = '1'
+# A submission's lists sent in groups as each is prepared (disabled: RGP showed 5.7 ms early-frame GPU starvation gaps on RDNA 4).
+# $env:LARP_SEND_AS_PREPARED = '1'
 # The game's 30 s watchdog fed while one of LARP's own waits is open (never for the game's own hangs).
 $env:LARP_FEED_ON_STALL = '1'
 # Render and recording threads raised to the job pools' priority (the core-reserve half needs a hybrid CPU).
@@ -135,6 +135,7 @@ $env:LARP_MEM_LOG = '1'             # #2073 10s VRAM breakdown + DXGI budget ove
 $env:LARP_CLASSIFY_UINT = '0'       # TEST (character trails, upstream #2908): shadow/raster tile classifiers as before v1.2.0. Trails gone = classifiers are the cause. Remove this line to go back (changes 3 shaders: re-prewarm)
 # v1.2.4 / v1.3.0 opt-in ports:
 # $env:LARP_MESH_EXACT = '1'         # commented out for RDNA 4 (jaxe: caused under-bridge shadow flicker on RX 9070 XT; mainly needed for RX 6000 / gun-shop crashes)
+$env:LARP_MESH_WAVE32 = '1'          # native SM 6.6 [WaveSize(32)] on mesh shaders (lifts RDNA 4 .gs occupancy 74.6% -> 93.2% at >=9/16)
 $env:LARP_F16_NATIVE = 'hw-rne'      # native SM 6.2 fptrunc + exact RNE fixup (jaxe port; shader-cache change; can also A/B 'hw')
 $env:LARP_DOF = 'off'                # zero-cost Depth of Field removal (jaxe port; only 23 shaders retranslate)
 $env:LARP_TIMER_RES_US = '500'       # 0.5 ms Windows timer tick via NtSetTimerResolution (jaxe port)

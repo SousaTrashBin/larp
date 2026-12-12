@@ -901,6 +901,21 @@ pub(super) fn computed_with_readers(p: &Program, readers: &Readers, v: Value, de
     false
 }
 
+/// Whether `LARP_MESH_WAVE32` asks mesh shaders to declare SM 6.6 `[WaveSize(32)]`.
+///
+/// On RDNA 4, `amdxc64` compiles unannotated mesh shaders as Wave64, leaving high-LDS /
+/// high-VGPR mesh pipelines at 3–4/16 waves/SIMD. Declaring `[WaveSize(32)]` natively in
+/// DXIL raises RDNA 4 `.gs` occupancy from ~75% to >93% at >=9/16 waves/SIMD without
+/// requiring Radeon Developer Panel Driver Experiments.
+fn mesh_wave32() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("LARP_MESH_WAVE32").is_ok_and(|v| {
+            matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes")
+        })
+    })
+}
+
 /// Returns the wave size annotation to emit on DXIL for a compute shader.
 fn emitted_wave_size(
     console_lanes: bool,
@@ -3599,6 +3614,9 @@ impl<'a> Lower<'a> {
         let mut no_barrier = HashSet::new();
         let mut mesh_plan = None;
         if let StageIo::Ms(ms) = &x.native.io {
+            if mesh_wave32() {
+                s.wave_size = Some(32);
+            }
             // The console uses a scalar allocation request. Restrict exact counts
             // to a single host wave, where the scalar values are group-uniform.
             if super::meshexact::enabled() && ms.threads <= s.wave_size.unwrap_or(32) {
