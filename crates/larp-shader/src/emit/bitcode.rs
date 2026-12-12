@@ -2282,11 +2282,18 @@ impl Module {
                 V::Inst(i) => match &m.insts[i as usize].op {
                     Op::Cast(Cast::Bitcast, inner) => eval_u32(m, *inner),
                     Op::Bin(Bin::And, a, b) => eval_u32(m, *a) & eval_u32(m, *b),
+                    Op::Select(cond, t, f) => {
+                        if (eval_u32(m, *cond) & 1) != 0 { eval_u32(m, *t) } else { eval_u32(m, *f) }
+                    }
                     Op::Cmp(p, a, b) => {
                         let (lhs, rhs) = (eval_u32(m, *a), eval_u32(m, *b));
                         let ok = match *p {
+                            pred::EQ => lhs == rhs,
                             pred::IULT => lhs < rhs,
+                            pred::IULE => lhs <= rhs,
+                            pred::SLE => (lhs as i32) <= (rhs as i32),
                             pred::OLE => f32::from_bits(lhs) <= f32::from_bits(rhs),
+                            pred::ORD => !f32::from_bits(lhs).is_nan() && !f32::from_bits(rhs).is_nan(),
                             other => panic!("eval_i1: unexpected predicate {other}"),
                         };
                         u32::from(ok)
