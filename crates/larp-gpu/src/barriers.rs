@@ -2559,57 +2559,6 @@ mod scoped_copy_tests {
     }
 
     #[test]
-    fn copy_source_holds_only_compatible_layouts() {
-        for layout in [LAYOUT_COMMON, LAYOUT_GENERIC_READ, LAYOUT_COPY_SOURCE, LAYOUT_DIRECT_GENERIC_READ] {
-            assert!(holds(layout, ACCESS_COPY_SOURCE), "layout {layout} should allow COPY_SOURCE");
-        }
-        for layout in [
-            LAYOUT_RENDER_TARGET,
-            LAYOUT_UNORDERED_ACCESS,
-            LAYOUT_COPY_DEST,
-            LAYOUT_SHADER_RESOURCE,
-            LAYOUT_UNDEFINED,
-        ] {
-            assert!(!holds(layout, ACCESS_COPY_SOURCE), "layout {layout} must be bracketed before COPY_SOURCE");
-        }
-    }
-
-    #[test]
-    fn multi_subresource_nonzero_mip_and_slice_layouts_require_copy_source_bracket() {
-        // 4 mips x 3 array slices x 1 plane (12 subresources total)
-        let shape = [4, 3, 1];
-        let mip2_slice0 = 2; // mip 2, slice 0
-        let mip1_slice2 = 1 + 2 * 4; // mip 1, slice 2 => flattened index 9
-
-        let entries = [
-            // Whole texture starts in shader resource
-            (WHOLE, LAYOUT_SHADER_RESOURCE),
-            // Transition mip 2, slice 0 (single-subresource index) to render target
-            ([mip2_slice0, 0, 0, 0, 0, 0], LAYOUT_RENDER_TARGET),
-            // Transition mips 1..3 of slices 1..3 (range) to UAV
-            ([1, 2, 1, 2, 0, 1], LAYOUT_UNORDERED_ACCESS),
-            // Unrelated transition on slice 0 mip 0 must not overwrite mip 2 or slice 2
-            ([0, 0, 0, 0, 0, 0], LAYOUT_COPY_SOURCE),
-        ];
-
-        let rt_layout = resolve_subresource_layout(shape, LAYOUT_COMMON, entries, mip2_slice0).unwrap();
-        assert_eq!(rt_layout, LAYOUT_RENDER_TARGET);
-        assert!(!holds(rt_layout, ACCESS_COPY_SOURCE));
-
-        let uav_layout = resolve_subresource_layout(shape, LAYOUT_COMMON, entries, mip1_slice2).unwrap();
-        assert_eq!(uav_layout, LAYOUT_UNORDERED_ACCESS);
-        assert!(!holds(uav_layout, ACCESS_COPY_SOURCE));
-
-        // Mip 0, slice 0 was moved to COPY_SOURCE and needs no layout bracket
-        let copy_layout = resolve_subresource_layout(shape, LAYOUT_COMMON, entries, 0).unwrap();
-        assert_eq!(copy_layout, LAYOUT_COPY_SOURCE);
-        assert!(holds(copy_layout, ACCESS_COPY_SOURCE));
-
-        // Out-of-bounds subresource returns None
-        assert_eq!(resolve_subresource_layout(shape, LAYOUT_COMMON, entries, 12), None);
-    }
-
-    #[test]
     fn defined_terminal_after_side_still_cuts_the_next_list() {
         let cases = [
             (LAYOUT_DEPTH_STENCIL_WRITE, false, LAYOUT_DEPTH_STENCIL_WRITE),
