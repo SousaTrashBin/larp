@@ -4067,7 +4067,9 @@ pub(crate) struct HostList {
     /// recorded and left the list with its own heap, graphics root
     /// signature, pipeline, target, viewport, scissor and topology
     /// ([`HostList::pass_state_left`]).
-    pass_state: std::sync::atomic::AtomicBool,
+    pass_state: std::sync::atomic::AtomicU8,
+    bound_view_heap: std::sync::atomic::AtomicUsize,
+    pass_dynamic: Mutex<Vec<(usize, u32, u32)>>,
     /// How often the last use of a texture the list names changed
     /// ([`HostList::uses_key`]), and how often to one that writes it
     /// ([`HostList::texture_writes`]).
@@ -4456,19 +4458,34 @@ impl PlanePass {
 /// scissor and topology and puts none of them back: the list records
 /// nothing of the title's after it, or has the title's state set again
 /// (`HostList::pass_state_left`).
+const PASS_STATE_NONE: u8 = 0;
+const PASS_STATE_GRAPHICS: u8 = 1;
+const PASS_STATE_ALL: u8 = 2;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PassState {
+    None,
+    Graphics,
+    All,
+}
+
+impl Drop for HostList {
+    fn drop(&mut self) {
+        self.release_pass_dynamic();
+    }
+}
+
 fn record_plane_pass(
-    list: &ID3D12GraphicsCommandList,
+    host_list: &HostList,
     depth: &ID3D12Resource,
     plane: &ID3D12Resource,
-) {
+) -> u8 {
+    let list = &host_list.list;
     let (Some(host), Some(pass)) = (host(), plane_pass()) else {
-        return;
+        return PASS_STATE_NONE;
     };
     // SAFETY: live resources.
     let (of, twin) = unsafe { (depth.GetDesc(), plane.GetDesc()) };
-    // An R16 typeless twin (53) holds steps, read as R16_UINT (57); an R32
-    // typeless one floats, read as R32_FLOAT (41). The depth view names
-    // the depth-stencil format of the texture's family (44: 45, 19: 20).
     let steps = twin.Format.0 == 53;
     let format = DXGI_FORMAT(match of.Format.0 {
         44 => 45,
@@ -4476,19 +4493,32 @@ fn record_plane_pass(
         typed => typed,
     });
     let Some((root, pipeline)) = pass.pipeline(steps, format) else {
-        return;
+        return PASS_STATE_NONE;
     };
     let slices = u32::from(of.DepthOrArraySize);
     let mips = u32::from(of.MipLevels);
-    if slices == 0 || mips == 0 {
-        return;
+    let total = slices.saturating_mul(mips);
+    if total == 0 {
+        return PASS_STATE_NONE;
     }
-    // Bind invariant descriptor heap, root signature, PSO and topology once
-    // before the (slice, mip) loop instead of re-binding on every subresource.
-    // SAFETY: an open list; the pass's heap, root signature and pipeline live
-    // for the process.
+    let bound_heap = host_list.bound_view_heap.load(Ordering::Relaxed);
+    let dynamic = (bound_heap != 0)
+        .then(|| crate::descriptor::take_dynamic(bound_heap, total))
+        .flatten();
+    if let Some((first, _, _, _)) = dynamic {
+        host_list
+            .pass_dynamic
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push((bound_heap, first, total));
+    } else {
+        host_list.bound_view_heap.store(0, Ordering::Relaxed);
+    }
+    // SAFETY: an open list; the pass's heap (if fallback), root signature and pipeline live for the process.
     unsafe {
-        list.SetDescriptorHeaps(&[Some(pass.views.clone())]);
+        if dynamic.is_none() {
+            list.SetDescriptorHeaps(&[Some(pass.views.clone())]);
+        }
         list.SetGraphicsRootSignature(&root);
         list.SetPipelineState(&pipeline);
         list.IASetPrimitiveTopology(
@@ -4497,7 +4527,30 @@ fn record_plane_pass(
     }
     for slice in 0..slices {
         for mip in 0..mips {
-            let slot = pass.next.fetch_add(1, Ordering::Relaxed) % PLANE_VIEWS;
+            let (cpu, gpu) = match dynamic {
+                Some((_, cpu_start, gpu_start, step)) => {
+                    let idx = slice * mips + mip;
+                    (
+                        D3D12_CPU_DESCRIPTOR_HANDLE {
+                            ptr: cpu_start.ptr + (idx * step) as usize,
+                        },
+                        D3D12_GPU_DESCRIPTOR_HANDLE {
+                            ptr: gpu_start.ptr + u64::from(idx * step),
+                        },
+                    )
+                }
+                None => {
+                    let slot = pass.next.fetch_add(1, Ordering::Relaxed) % PLANE_VIEWS;
+                    (
+                        D3D12_CPU_DESCRIPTOR_HANDLE {
+                            ptr: pass.cpu + (slot * pass.step) as usize,
+                        },
+                        D3D12_GPU_DESCRIPTOR_HANDLE {
+                            ptr: pass.gpu + u64::from(slot * pass.step),
+                        },
+                    )
+                }
+            };
             let view = D3D12_SHADER_RESOURCE_VIEW_DESC {
                 Format: DXGI_FORMAT(if steps { 57 } else { 41 }),
                 ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2DARRAY,
@@ -4526,14 +4579,7 @@ fn record_plane_pass(
             };
             let target = host.dsv(depth, Some(&target));
             let (width, height) = ((of.Width >> mip).max(1) as u32, (of.Height >> mip).max(1));
-            let cpu = D3D12_CPU_DESCRIPTOR_HANDLE {
-                ptr: pass.cpu + (slot * pass.step) as usize,
-            };
-            let gpu = D3D12_GPU_DESCRIPTOR_HANDLE {
-                ptr: pass.gpu + u64::from(slot * pass.step),
-            };
-            // SAFETY: an open list; a slot of our heap; live resources and
-            // objects (the pass's own live as long as the process).
+            // SAFETY: an open list; a slot of our heap or bound title heap; live resources.
             unsafe {
                 host.device
                     .CreateShaderResourceView(plane, Some(&view), cpu);
@@ -4559,6 +4605,7 @@ fn record_plane_pass(
             crate::resource::PLANES[0].fetch_add(1, Ordering::Relaxed);
         }
     }
+    if dynamic.is_some() { PASS_STATE_GRAPHICS } else { PASS_STATE_ALL }
 }
 
 /// Records into `list` the copy of the subresources `sub` (a barrier's
@@ -8738,7 +8785,9 @@ impl Host {
                 title: false,
                 dirty: std::sync::atomic::AtomicBool::new(lease.is_some()),
                 twins: Mutex::default(),
-                pass_state: std::sync::atomic::AtomicBool::new(false),
+                pass_state: std::sync::atomic::AtomicU8::new(PASS_STATE_NONE),
+                bound_view_heap: std::sync::atomic::AtomicUsize::new(0),
+                pass_dynamic: Mutex::default(),
                 uses_changed: std::sync::atomic::AtomicU64::new(0),
                 texture_writes: std::sync::atomic::AtomicU64::new(0),
                 prelude,
@@ -12985,7 +13034,9 @@ impl HostList {
         self.has_barrier.store(false, Ordering::Relaxed);
         self.dirty.store(false, Ordering::Relaxed);
         self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
-        self.pass_state.store(false, Ordering::Relaxed);
+        self.pass_state.store(PASS_STATE_NONE, Ordering::Relaxed);
+        self.bound_view_heap.store(0, Ordering::Relaxed);
+        self.release_pass_dynamic();
         #[cfg(feature = "diagnostics")]
         self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.card_reads.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -13368,6 +13419,7 @@ impl HostList {
         if planes.is_empty() {
             return;
         }
+        let mut left = PASS_STATE_NONE;
         crate::query::outside(self, || {
             let mut writes = Vec::with_capacity(planes.len());
             let mut backs = Vec::with_capacity(planes.len());
@@ -13378,7 +13430,7 @@ impl HostList {
             }
             crate::barriers::record_textures(&self.list, &writes);
             for &(depth, plane) in &planes {
-                record_plane_pass(&self.list, &depth.texture, &plane.texture);
+                left = left.max(record_plane_pass(self, &depth.texture, &plane.texture));
             }
             let restore: Vec<_> = planes
                 .iter()
@@ -13390,17 +13442,25 @@ impl HostList {
             }
             crate::barriers::record_textures(&self.list, &backs);
         });
-        self.pass_state.store(true, Ordering::Relaxed);
+        if left != PASS_STATE_NONE {
+            self.pass_state.fetch_max(left, Ordering::Relaxed);
+        }
+    }
+
+    pub(crate) fn set_bound_view_heap(&self, heap: usize) {
+        self.bound_view_heap.store(heap, Ordering::Relaxed);
+    }
+
+    pub(crate) fn release_pass_dynamic(&self) {
+        let slots = std::mem::take(&mut *self.pass_dynamic.lock().unwrap_or_else(|e| e.into_inner()));
+        for (heap, first, n) in slots {
+            crate::descriptor::release_dynamic(heap, first, n);
+        }
     }
 
     /// Ahead of a barrier of the title's that takes the subresources `sub`
     /// of depth texture `depth` out of UNORDERED_ACCESS: the texture is
-    /// given what the shaders wrote to its twin. A depth plane's twin is
-    /// drawn into the plane by a pass ([`record_plane_pass`]), outside the
-    /// title's occlusion queries, the whole texture taken to
-    /// DEPTH_STENCIL_WRITE for it and back; the pass leaves the list with
-    /// its own state, which the next draw or dispatch replaces with the
-    /// title's before it sets anything ([`HostList::pass_state_left`]).
+    /// given what the shaders wrote to its twin.
     #[allow(dead_code)]
     pub(crate) fn twin_out(
         &self,
@@ -13411,12 +13471,16 @@ impl HostList {
         self.twins_out(&[(depth, twin, sub)]);
     }
 
-    /// Before a draw or dispatch sets anything on the list: whether the
-    /// list holds the state of the pass that draws a depth plane's twin
-    /// into the plane ([`HostList::twin_out`]), which the caller replaces
-    /// with the title's.
-    pub(crate) fn pass_state_left(&self) -> bool {
-        self.pass_state.load(Ordering::Relaxed) && self.pass_state.swap(false, Ordering::Relaxed)
+    pub(crate) fn pass_state_left(&self) -> PassState {
+        let state = self.pass_state.load(Ordering::Relaxed);
+        if state == PASS_STATE_NONE {
+            return PassState::None;
+        }
+        match self.pass_state.swap(PASS_STATE_NONE, Ordering::Relaxed) {
+            PASS_STATE_GRAPHICS => PassState::Graphics,
+            PASS_STATE_ALL => PassState::All,
+            _ => PassState::None,
+        }
     }
 
     /// At submission: the list that runs just before this one with the
@@ -19887,7 +19951,9 @@ pub(crate) mod pix_test_support {
             title: false,
             dirty: std::sync::atomic::AtomicBool::new(false),
             twins: Mutex::default(),
-            pass_state: std::sync::atomic::AtomicBool::new(false),
+            pass_state: std::sync::atomic::AtomicU8::new(PASS_STATE_NONE),
+            bound_view_heap: std::sync::atomic::AtomicUsize::new(0),
+            pass_dynamic: Mutex::default(),
             uses_changed: std::sync::atomic::AtomicU64::new(0),
             texture_writes: std::sync::atomic::AtomicU64::new(0),
             prelude: OnceLock::new(),

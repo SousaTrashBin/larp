@@ -199,6 +199,9 @@ pub(crate) fn tables_done(lists: &[This]) {
         let ptr = this.cast_mut().cast::<List>();
         // SAFETY: the title passes our lists, closed during submission.
         let list = unsafe { &*ptr };
+        for host in list.earlier.iter().map(|p| &p.host).chain(list.host.as_ref()) {
+            host.release_pass_dynamic();
+        }
         if !waits_in(list) {
             // SAFETY: disjoint field, closed list during submission.
             unsafe { (*std::ptr::addr_of_mut!((*ptr).state)).tables_done() };

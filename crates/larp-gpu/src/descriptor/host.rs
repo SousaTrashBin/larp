@@ -1563,8 +1563,10 @@ impl HostHeap {
 
     /// Records what title slot `index` now holds for shaders that pick
     /// buffers from the heap: its element stride in the table, and whether
-    /// it is a buffer view at all.
-    fn note_buffer(&self, index: u32, view: Option<&View>) {
+    /// it is a buffer view at all. When `mark_changed` is false (the
+    /// heap-buffer pass mirroring a slot it just drained from `changed`),
+    /// `changed` is not re-enqueued so the slot is not scanned again next frame.
+    fn note_buffer(&self, index: u32, view: Option<&View>, mark_changed: bool) {
         if self.sampler {
             return;
         }
@@ -1605,13 +1607,12 @@ impl HostHeap {
         let word = (index as usize) >> 6;
         let bit = 1u64 << (index & 63);
         if opt
-            && stride.is_none()
-            && self
-                .is_buffer
-                .get(word)
-                .is_some_and(|w| w.load(std::sync::atomic::Ordering::Acquire) & bit == 0)
+            && let Some(w) = self.is_buffer.get(word)
         {
-            return;
+            let present = w.load(std::sync::atomic::Ordering::Acquire) & bit != 0;
+            if (stride.is_none() && !present) || (!mark_changed && stride.is_some() && present) {
+                return;
+            }
         }
         let mut buffers = self.buffers.lock().unwrap_or_else(|e| e.into_inner());
         let was = if stride.is_some() {
@@ -1627,7 +1628,7 @@ impl HostHeap {
             }
             removed
         };
-        if was {
+        if was && mark_changed {
             let mut changed = self.changed.lock().unwrap_or_else(|e| e.into_inner());
             changed.insert(index);
             self.has_changed.store(true, std::sync::atomic::Ordering::Release);
@@ -1757,7 +1758,7 @@ impl HostHeap {
             self.made[index as usize].store(0, std::sync::atomic::Ordering::Relaxed);
             self.null_kind[index as usize].store(NULL_KIND_DEFAULT_SRV, std::sync::atomic::Ordering::Relaxed);
             self.make_null(index);
-            self.note_buffer(index, None);
+            self.note_buffer(index, None, true);
             crate::texevents::not_shown(heap_start + u64::from(index) * step);
             cleared += 1;
         }
@@ -1922,6 +1923,10 @@ impl HostHeap {
         }
     }
 
+    pub(crate) fn step(&self) -> u32 {
+        self.step
+    }
+
     /// Makes host slot `index` from the record the title has at `handle`
     /// again, changed or not (`super::remake`), as `by` makes it: as
     /// [`HostHeap::mirror_by`], with the record taken for changed
@@ -1929,7 +1934,7 @@ impl HostHeap {
     pub(crate) fn remake(&self, index: u32, handle: u64, by: By) {
         #[cfg(feature = "diagnostics")]
         super::RECORDS[super::REMADE].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let _ = self.make_from(index, handle, by, true);
+        let _ = self.make_from_marking(index, handle, by, true, true);
     }
 
     /// [`HostHeap::mirror_by`] for a draw (`for_draw`), else as at the
@@ -1938,30 +1943,27 @@ impl HostHeap {
         self.mirror_by(index, handle, if for_draw { By::Draw } else { By::Write })
     }
 
+    /// [`HostHeap::mirror_by`] for [`crate::draw::State::heap_buffers`],
+    /// updating the slot and buffer metadata without re-enqueueing `index`
+    /// back into `self.changed`.
+    pub(crate) fn mirror_for_heap_pass(&self, index: u32, handle: u64) -> Option<View> {
+        self.make_from_marking(index, handle, By::Draw, false, false)
+    }
+
     /// Makes host slot `index` from the record the title has at `handle`
     /// if it changed since, and returns the view recorded there. Buffer
     /// views are made only for draws ([`By::Draw`]), which also copy their
     /// data: a host copy of a buffer is made on first use.
     pub(crate) fn mirror_by(&self, index: u32, handle: u64, by: By) -> Option<View> {
-        self.make_from(index, handle, by, false)
+        self.make_from_marking(index, handle, by, false, true)
     }
 
-    /// [`HostHeap::mirror_by`]; `again`: the record is taken for changed
-    /// whether it is or not ([`HostHeap::remake`]).
-    ///
-    /// The record is read under the lock over `made` and judged under it
-    /// to the end: a making that read it before the lock could make the
-    /// slot from a record older than the one a making on another thread
-    /// made it from meanwhile, and the layer's writes of a record the
-    /// slot's own (`super::event_record`) are made under it.
-    ///
-    /// `made` keeps the key of the record each slot was last made from: 0
-    /// for a slot null or left for later, [`REMADE_AWAY`] for one that
-    /// shows a view made from its record although that record names
-    /// another texture now (kept on it by a hold, `crate::texevents::hold`):
-    /// any making of the record makes the slot, and a record of no view
-    /// makes it null.
+    #[cfg_attr(not(test), allow(dead_code))]
     fn make_from(&self, index: u32, handle: u64, by: By, again: bool) -> Option<View> {
+        self.make_from_marking(index, handle, by, again, true)
+    }
+
+    fn make_from_marking(&self, index: u32, handle: u64, by: By, again: bool, mark_changed: bool) -> Option<View> {
         let _zone = larp_tracy::zone_fine!("views: mirror a title slot");
         let for_draw = by == By::Draw;
         let _drawing = if for_draw { crate::bufahead::drawing() } else { None };
@@ -2127,11 +2129,11 @@ impl HostHeap {
                     std::sync::atomic::Ordering::Relaxed,
                 );
                 self.make_null(index);
-                self.note_buffer(index, None);
+                self.note_buffer(index, None, mark_changed);
                 crate::texevents::not_shown(handle);
             } else if for_draw {
                 // Left for later and stale since: out of the sets and the stride table.
-                self.note_buffer(index, None);
+                self.note_buffer(index, None, mark_changed);
             } else {
                 // (A slot made null meanwhile whose record names no view now:
                 // a hold of it is over; the title's write ends it, not a bind.)
@@ -2189,7 +2191,7 @@ impl HostHeap {
             if prev_made != 0 {
                 self.made[index as usize].store(0, std::sync::atomic::Ordering::Release);
             }
-            self.note_buffer(index, Some(&view));
+            self.note_buffer(index, Some(&view), mark_changed);
             // A view of a texture object that has no host copy yet waits
             // for it, as buffer views wait for a draw: the slot is made
             // when the texture gets its copy (`super::make_waiting`), or

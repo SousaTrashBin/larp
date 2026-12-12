@@ -1794,8 +1794,8 @@ struct Picks {
     slots: crate::host::FastMap<u32, Picked>,
     /// (entry, slot) of the slots whose record names a table entry.
     by_entry: std::collections::BTreeSet<(u32, u32)>,
-    /// The slots of each watched range.
-    by_watch: crate::host::FastMap<(u64, u64), std::collections::BTreeSet<u32>>,
+    /// The slots of each watched range, bucketed by span size and starting block.
+    by_watch: WatchIndex,
     /// Per host copy that slots' views read (by the copy's address): what
     /// they read of it ([`Span`]). Kept as slots are taken and put: a pass
     /// refreshes each copy over the span its views cover, and working the
@@ -1936,12 +1936,7 @@ impl Picks {
                 self.views -= 1;
             }
         }
-        if let Some(at) = self.by_watch.get_mut(&was.watch) {
-            at.remove(&slot);
-            if at.is_empty() {
-                self.by_watch.remove(&was.watch);
-            }
-        }
+        self.by_watch.remove(was.watch, slot);
         Some(was)
     }
 
@@ -1972,7 +1967,7 @@ impl Picks {
             }
             self.views += 1;
         }
-        self.by_watch.entry(picked.watch).or_default().insert(slot);
+        self.by_watch.insert(picked.watch, slot);
         self.slots.insert(slot, picked);
     }
 
@@ -2080,6 +2075,120 @@ fn meets(joined: &[(u64, u64)], (start, end): (u64, u64)) -> bool {
     // their ends too.
     let k = joined.partition_point(|r| r.1 <= start);
     joined.get(k).is_some_and(|r| r.0 < end)
+}
+
+const WATCH_SHIFTS: [u32; 9] = [12, 16, 20, 24, 28, 32, 36, 40, 48];
+
+#[derive(Default)]
+struct WatchIndex {
+    levels: [std::collections::BTreeMap<(u64, (u64, u64)), std::collections::BTreeSet<u32>>; WATCH_SHIFTS.len()],
+    overflow: std::collections::BTreeMap<(u64, u64), std::collections::BTreeSet<u32>>,
+}
+
+impl WatchIndex {
+    #[cfg(test)]
+    fn is_empty(&self) -> bool {
+        self.overflow.is_empty() && self.levels.iter().all(|level| level.is_empty())
+    }
+
+    #[cfg(test)]
+    fn contains_key(&self, watch: &(u64, u64)) -> bool {
+        match Self::level_and_bucket(*watch) {
+            Some((level, bucket)) => self.levels[level].contains_key(&(bucket, *watch)),
+            None => self.overflow.contains_key(watch),
+        }
+    }
+
+    #[cfg(test)]
+    fn contains_slot(&self, watch: (u64, u64), slot: u32) -> bool {
+        match Self::level_and_bucket(watch) {
+            Some((level, bucket)) => self.levels[level].get(&(bucket, watch)).is_some_and(|s| s.contains(&slot)),
+            None => self.overflow.get(&watch).is_some_and(|s| s.contains(&slot)),
+        }
+    }
+
+    fn level_and_bucket(watch: (u64, u64)) -> Option<(usize, u64)> {
+        let len = watch.1.checked_sub(watch.0).filter(|&l| l > 0)?;
+        for (level, &shift) in WATCH_SHIFTS.iter().enumerate() {
+            if len <= (1u64 << shift) {
+                return Some((level, watch.0 >> shift));
+            }
+        }
+        None
+    }
+
+    fn insert(&mut self, watch: (u64, u64), slot: u32) {
+        match Self::level_and_bucket(watch) {
+            Some((level, bucket)) => {
+                self.levels[level].entry((bucket, watch)).or_default().insert(slot);
+            }
+            None => {
+                self.overflow.entry(watch).or_default().insert(slot);
+            }
+        }
+    }
+
+    fn remove(&mut self, watch: (u64, u64), slot: u32) {
+        match Self::level_and_bucket(watch) {
+            Some((level, bucket)) => {
+                let key = (bucket, watch);
+                if let Some(at) = self.levels[level].get_mut(&key) {
+                    at.remove(&slot);
+                    if at.is_empty() {
+                        self.levels[level].remove(&key);
+                    }
+                }
+            }
+            None => {
+                if let Some(at) = self.overflow.get_mut(&watch) {
+                    at.remove(&slot);
+                    if at.is_empty() {
+                        self.overflow.remove(&watch);
+                    }
+                }
+            }
+        }
+    }
+
+    fn extend_matching(&self, changes: &[(u64, u64)], slots: &mut Vec<u32>) {
+        if changes.is_empty() {
+            return;
+        }
+        for (level, map) in self.levels.iter().enumerate() {
+            if map.is_empty() {
+                continue;
+            }
+            let shift = WATCH_SHIFTS[level];
+            let mut query = |lo: u64, hi: u64| {
+                for ((_, watch), at) in map.range((lo, (0, 0))..=(hi, (u64::MAX, u64::MAX))) {
+                    if meets(changes, *watch) {
+                        slots.extend(at.iter().copied());
+                    }
+                }
+            };
+            let mut pending: Option<(u64, u64)> = None;
+            for &(start, end) in changes {
+                let lo = (start >> shift).saturating_sub(1);
+                let hi = end.saturating_sub(1).max(start) >> shift;
+                match pending {
+                    Some((p_lo, p_hi)) if lo <= p_hi => pending = Some((p_lo, p_hi.max(hi))),
+                    Some((p_lo, p_hi)) => {
+                        query(p_lo, p_hi);
+                        pending = Some((lo, hi));
+                    }
+                    None => pending = Some((lo, hi)),
+                }
+            }
+            if let Some((p_lo, p_hi)) = pending {
+                query(p_lo, p_hi);
+            }
+        }
+        for (watch, at) in &self.overflow {
+            if meets(changes, *watch) {
+                slots.extend(at.iter().copied());
+            }
+        }
+    }
 }
 static DROPPED: AtomicU64 = AtomicU64::new(0);
 
@@ -3103,34 +3212,46 @@ impl State {
         }
     }
 
-    /// The host list has none of the state the title set: the pipeline, root
-    /// signatures and heaps are set by the next bind, the rest here.
-    fn set_again(&mut self, list: &HostList) {
-        let previous = std::mem::take(&mut self.fixed_host);
+    pub(crate) fn foreign_host_lost(&mut self, list: &HostList) {
         self.host_pipeline = 0;
         self.host_roots = [0; 2];
         self.host_heaps = [0; 2];
         self.input_vertex = None;
         self.input_index = None;
+        list.set_bound_view_heap(0);
+        let _ = list.pass_state_left();
+    }
+
+    pub(crate) fn foreign_heaps_and_roots_lost(&mut self, list: &HostList) {
+        self.host_pipeline = 0;
+        self.host_roots = [0; 2];
+        self.host_heaps = [0; 2];
+        list.set_bound_view_heap(0);
+    }
+
+    fn restore_graphics_targets_and_raster(&mut self, list: &HostList, previous_viewports: bool, previous_scissors: bool) {
         if self.topology_set {
             self.set_topology(list, self.topology);
         }
         if self.targets_set {
             self.targets_viewed(list);
         } else {
-            // The title set none: none of ours stays set (the depth target
-            // of the pass that draws a twin into its depth plane).
             // SAFETY: an open list.
             unsafe { list.list.OMSetRenderTargets(0, None, false, None) };
         }
-        if previous.viewports || !self.viewports.is_empty() {
+        if previous_viewports || !self.viewports.is_empty() {
             crate::draw::viewports(list, &self.viewports);
             self.fixed_host.viewports = true;
         }
-        if previous.scissors || !self.scissors.is_empty() {
+        if previous_scissors || !self.scissors.is_empty() {
             crate::draw::scissors(list, &self.scissors);
             self.fixed_host.scissors = true;
         }
+    }
+
+    pub(crate) fn restore_fixed_state(&mut self, list: &HostList) {
+        let previous = std::mem::take(&mut self.fixed_host);
+        self.restore_graphics_targets_and_raster(list, previous.viewports, previous.scissors);
         if previous.blend || self.blend.is_some() {
             crate::draw::blend_factor(list, self.blend.as_ref());
             self.fixed_host.blend = true;
@@ -3143,6 +3264,60 @@ impl State {
             crate::draw::depth_bounds(list, min, max);
             self.fixed_host.depth = true;
         }
+    }
+
+    fn after_plane_pass_same_heap(&mut self, list: &HostList) {
+        self.host_pipeline = 0;
+        self.host_roots[0] = 0;
+        let prev_vp = self.fixed_host.viewports;
+        let prev_sc = self.fixed_host.scissors;
+        self.restore_graphics_targets_and_raster(list, prev_vp, prev_sc);
+    }
+
+    /// The host list has none of the state the title set: the pipeline, root
+    /// signatures and heaps are set by the next bind, the rest here.
+    fn set_again(&mut self, list: &HostList) {
+        self.foreign_host_lost(list);
+        self.restore_fixed_state(list);
+    }
+
+    pub(crate) fn ensure_title_heaps(&mut self, list: &HostList) {
+        if self.host_heaps != self.heaps {
+            let mut heaps: [Option<ID3D12DescriptorHeap>; 2] = [None, None];
+            let mut n = 0usize;
+            let mut bound_view = 0usize;
+            for (i, &h) in self.heaps.iter().enumerate() {
+                if h != 0
+                    && let Some(host_heap) = crate::descriptor::heap(h as This).host()
+                {
+                    list.keep(&host_heap.heap);
+                    if i == 0 {
+                        bound_view = h;
+                    }
+                    if n < heaps.len() {
+                        heaps[n] = Some(host_heap.heap.clone());
+                        n += 1;
+                    }
+                }
+            }
+            // SAFETY: an open list and shader-visible heaps.
+            unsafe { list.list.SetDescriptorHeaps(&heaps[..n]) };
+            list.set_bound_view_heap(bound_view);
+            self.host_heaps = self.heaps;
+            self.host_roots = [0; 2];
+        }
+    }
+
+    pub(crate) fn alloc_dynamic_views(
+        &mut self,
+        n: u32,
+    ) -> Option<(D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_GPU_DESCRIPTOR_HANDLE, u32)> {
+        let heap = self.heaps[0];
+        let (first, cpu, gpu, step) = crate::descriptor::take_dynamic(heap, n)?;
+        self.dynamic.push((heap, first, n));
+        #[cfg(feature = "diagnostics")]
+        crate::descriptor::host::drawstat::add(crate::descriptor::host::drawstat::LIST_SINGLES, u64::from(n));
+        Some((cpu, gpu, step))
     }
 
     /// The user-data value of a root argument, as translated shaders read
@@ -3499,8 +3674,10 @@ impl State {
             .then(|| crate::descriptor::host::memo_scope(std::ptr::from_ref(list) as usize));
         // The pass that gave a depth plane what shaders wrote to its twin
         // (`HostList::twin_out`) left the list with state of its own.
-        if list.pass_state_left() {
-            self.set_again(list);
+        match list.pass_state_left() {
+            crate::host::PassState::None => {}
+            crate::host::PassState::Graphics => self.after_plane_pass_same_heap(list),
+            crate::host::PassState::All => self.set_again(list),
         }
         if compute || crate::cardzones::draws_by_pipeline() {
             crate::cardzones::mark(list, p.pso.as_raw() as u64, || crate::cardzones::pipeline(p));
@@ -3513,25 +3690,7 @@ impl State {
         self.watch_picks(p, compute);
         // Heaps first: a root signature with directly indexed heaps must be
         // set after them.
-        if self.host_heaps != self.heaps {
-            let mut heaps: [Option<ID3D12DescriptorHeap>; 2] = [None, None];
-            let mut n = 0usize;
-            for &h in &self.heaps {
-                if h != 0
-                    && let Some(host_heap) = crate::descriptor::heap(h as This).host()
-                {
-                    list.keep(&host_heap.heap);
-                    if n < heaps.len() {
-                        heaps[n] = Some(host_heap.heap.clone());
-                        n += 1;
-                    }
-                }
-            }
-            // SAFETY: an open list and shader-visible heaps.
-            unsafe { l.SetDescriptorHeaps(&heaps[..n]) };
-            self.host_heaps = self.heaps;
-            self.host_roots = [0; 2];
-        }
+        self.ensure_title_heaps(list);
         let root = p.root.as_raw() as usize;
         self.bind_root_if_changed(compute, root, || {
             // SAFETY: an open list and a live root signature.
@@ -4119,11 +4278,7 @@ impl State {
                 let released = slots.len();
                 if !changes.is_empty() {
                     let changes = joined(changes);
-                    for (watch, at) in &picks.by_watch {
-                        if meets(&changes, *watch) {
-                            slots.extend(at.iter().copied());
-                        }
-                    }
+                    picks.by_watch.extend_matching(&changes, &mut slots);
                 }
                 why[0] = written as u64;
                 why[1] = (released - written) as u64;
@@ -4188,7 +4343,7 @@ impl State {
             let swept = (n >= named)
                 .then(|| (host.buffer_changed(index), crate::descriptor::stage::seq(), crate::descriptor::ended_count()));
             let handle = heap.handle(index);
-            let view = handle.and_then(|handle| host.mirror(index, handle, true));
+            let view = handle.and_then(|handle| host.mirror_for_heap_pass(index, handle));
             let now = match (&view, handle) {
                 (Some(view), Some(handle)) => {
                     // Every 64 views while the device lives (a cheap query).
@@ -8368,7 +8523,7 @@ mod tests {
         let mut picks = Picks::default();
         picks.update(7, Some(picked((0x1000, 0x2000), Some(3))));
         assert!(picks.by_entry.contains(&(3, 7)));
-        assert!(picks.by_watch[&(0x1000, 0x2000)].contains(&7));
+        assert!(picks.by_watch.contains_slot((0x1000, 0x2000), 7));
 
         // The same again: nothing moves.
         picks.spans_dirty = false;
@@ -8380,7 +8535,7 @@ mod tests {
         picks.update(7, Some(picked((0x3000, 0x4000), Some(4))));
         assert!(!picks.by_entry.contains(&(3, 7)) && picks.by_entry.contains(&(4, 7)));
         assert!(!picks.by_watch.contains_key(&(0x1000, 0x2000)));
-        assert!(picks.by_watch[&(0x3000, 0x4000)].contains(&7));
+        assert!(picks.by_watch.contains_slot((0x3000, 0x4000), 7));
 
         // No view any more: the slot goes; a slot never kept stays out.
         picks.update(7, None);
